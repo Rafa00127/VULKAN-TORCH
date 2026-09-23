@@ -63,8 +63,16 @@ def causal_mask(t, y, x):
     return np.where(gt, np.float32(0.0), np.float32(-np.inf))
 
 
-def _to_heads(x, n_tok, n_head):
-    """PT [T, nh*hd] -> PT [nh, T, hd] (ggml ne=[hd,T,nh])."""
+def _to_heads(x, n_tok, n_head, need_contiguous=True):
+    """PT [T, nh*hd] -> ggml ne=[hd, T, nh] for flash_attn.
+
+    ``need_contiguous=False`` returns a **strided view** over the same buffer, no copy
+    (Q only feeds flash_attn, so it can). K/V stay contiguous: they are the source of
+    the KV-cache ``cpy``/``set_rows``, which require contiguous rows. Strides are
+    4-byte based because the source is a ``linear``/``rope`` F32 output.
+    """
+    if not need_contiguous:
+        return mt.view_3d(x, D_HEAD, n_tok, n_head, n_head * D_HEAD * 4, D_HEAD * 4, 0)
     x4 = mt.reshape(x, [n_tok, n_head, D_HEAD, 1])
     return mt.reshape(mt.contiguous(mt.permute_pt(x4, 1, 0, 2, 3)), [n_head, n_tok, D_HEAD])
 
@@ -85,8 +93,8 @@ def _qkv(w, li, x, n_tok, pos):
     v = mt.reshape(mt.linear(h, w[f"blk.{li}.attn_v.weight"]), [n_tok, N_HEAD_KV, D_HEAD])
     q = mt.rope_multi(q, pos, D_HEAD, ROPE_SECTIONS, ROPE_MODE_MROPE, ROPE_N_CTX, ROPE_BASE)
     k = mt.rope_multi(k, pos, D_HEAD, ROPE_SECTIONS, ROPE_MODE_MROPE, ROPE_N_CTX, ROPE_BASE)
-    return (_to_heads(q, n_tok, N_HEAD), _to_heads(k, n_tok, N_HEAD_KV),
-            _to_heads(v, n_tok, N_HEAD_KV))
+    return (_to_heads(q, n_tok, N_HEAD, need_contiguous=False),
+            _to_heads(k, n_tok, N_HEAD_KV), _to_heads(v, n_tok, N_HEAD_KV))
 
 
 def prefill_layer(w, li, x, kv_k, kv_v, pos, mask, n_tok, max_ctx):
@@ -96,8 +104,10 @@ def prefill_layer(w, li, x, kv_k, kv_v, pos, mask, n_tok, max_ctx):
 
     mt.cpy(kh, mt.view_4d(kv_k, D_HEAD, n_tok, N_HEAD_KV, 1, nb1, nb2, nb3, li * nb3))
     mt.cpy(vh, mt.view_4d(kv_v, D_HEAD, n_tok, N_HEAD_KV, 1, nb1, nb2, nb3, li * nb3))
-    kf = mt.contiguous(mt.view_3d(kv_k, D_HEAD, n_tok, N_HEAD_KV, nb1, nb2, li * nb3))
-    vf = mt.contiguous(mt.view_3d(kv_v, D_HEAD, n_tok, N_HEAD_KV, nb1, nb2, li * nb3))
+    # strided views into the cache -- flash_attn reads them with these strides, so the
+    # window is not copied (that copy was ~19 MB/layer/token)
+    kf = mt.view_3d(kv_k, D_HEAD, n_tok, N_HEAD_KV, nb1, nb2, li * nb3)
+    vf = mt.view_3d(kv_v, D_HEAD, n_tok, N_HEAD_KV, nb1, nb2, li * nb3)
 
     attn = mt.flash_attn(qh, kf, vf, mask, 1.0 / np.sqrt(D_HEAD))
     attn = mt.reshape(mt.contiguous(attn), [n_tok, N_HEAD * D_HEAD])
@@ -119,8 +129,8 @@ def decode_layer(w, li, x, kv_k, kv_v, pos, row, mask, lk, max_ctx):
 
     mt.set_rows(mt.view_3d(kv_k, D_HEAD, max_ctx, N_HEAD_KV, nb1, nb2, li * nb3), kh, row)
     mt.set_rows(mt.view_3d(kv_v, D_HEAD, max_ctx, N_HEAD_KV, nb1, nb2, li * nb3), vh, row)
-    kf = mt.contiguous(mt.view_3d(kv_k, D_HEAD, lk, N_HEAD_KV, nb1, nb2, li * nb3))
-    vf = mt.contiguous(mt.view_3d(kv_v, D_HEAD, lk, N_HEAD_KV, nb1, nb2, li * nb3))
+    kf = mt.view_3d(kv_k, D_HEAD, lk, N_HEAD_KV, nb1, nb2, li * nb3)
+    vf = mt.view_3d(kv_v, D_HEAD, lk, N_HEAD_KV, nb1, nb2, li * nb3)
 
     attn = mt.flash_attn(qh, kf, vf, mask, 1.0 / np.sqrt(D_HEAD))
     attn = mt.reshape(mt.contiguous(attn), [1, N_HEAD * D_HEAD])

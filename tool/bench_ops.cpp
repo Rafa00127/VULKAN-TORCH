@@ -55,6 +55,16 @@ static void init_tensor(ggml_tensor * t, int64_t int_lo = 0, int64_t int_hi = -1
         std::vector<ggml_fp16_t> data(n);
         for (auto & x : data) x = ggml_fp32_to_fp16(frand());
         ggml_backend_tensor_set(t, data.data(), 0, n * sizeof(ggml_fp16_t));
+    } else if (t->type == GGML_TYPE_BF16) {
+        // no bf16 in C++; bf16 is the top half of the f32 bit pattern
+        std::vector<uint16_t> data(n);
+        for (auto & x : data) {
+            float v = frand();
+            uint32_t bits;
+            memcpy(&bits, &v, 4);
+            x = (uint16_t) (bits >> 16);
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, n * sizeof(uint16_t));
     } else if (t->type == GGML_TYPE_I32) {
         const int64_t hi = int_hi >= 0 ? int_hi : (t->ne[0] > 0 ? t->ne[0] : 1);
         std::vector<int32_t> data(n);
@@ -139,11 +149,14 @@ struct case_mul_mat : bench_case {
 
 struct case_flash_attn : bench_case {
     int64_t hd, nh, nkv, T;
-    case_flash_attn(int64_t hd, int64_t nh, int64_t nkv, int64_t T) : hd(hd), nh(nh), nkv(nkv), T(T) {}
+    bool no_mask;   // the ViT encoder attends over all patches (mask == nullptr)
+    case_flash_attn(int64_t hd, int64_t nh, int64_t nkv, int64_t T, bool no_mask = false)
+        : hd(hd), nh(nh), nkv(nkv), T(T), no_mask(no_mask) {}
     const char * op() const override { return "flash_attn_ext"; }
     std::string vars() const override {
         char b[128];
-        snprintf(b, sizeof(b), "hd=%lld nh=%lld nkv=%lld T=%lld", (long long) hd, (long long) nh, (long long) nkv, (long long) T);
+        snprintf(b, sizeof(b), "hd=%lld nh=%lld nkv=%lld T=%lld%s", (long long) hd, (long long) nh,
+                 (long long) nkv, (long long) T, no_mask ? " nomask" : "");
         return b;
     }
     uint64_t flops(ggml_tensor * out) const override {
@@ -155,7 +168,10 @@ struct case_flash_attn : bench_case {
         ggml_tensor * q = nt(ctx, GGML_TYPE_F32, "q", hd, T, nh, 1);
         ggml_tensor * k = nt(ctx, GGML_TYPE_F16, "k", hd, T, nkv, 1);
         ggml_tensor * v = nt(ctx, GGML_TYPE_F16, "v", hd, T, nkv, 1);
-        ggml_tensor * mask = nt(ctx, GGML_TYPE_F16, "mask", T, T, 1, 1);
+        ggml_tensor * mask = nullptr;
+        if (!no_mask) {
+            mask = nt(ctx, GGML_TYPE_F16, "mask", T, T, 1, 1);
+        }
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
         ggml_set_name(out, "out");
         return out;
@@ -999,6 +1015,36 @@ static std::vector<case_ptr> make_cases() {
     // --- indexing ---
     add(new case_get_rows(1280, 512));
     add(new case_set_rows(128, 512, 2048));
+
+    // --- PaddleOCR-VL: the shapes the port actually runs -----------------------
+    // Image 1848x392 -> 3696 patches (n_w=132, n_h=28); ViT n_embd 1152 / n_ff 4304;
+    // LLM (ERNIE-4.5-0.3B) T=937 prompt, 1024 embd, 2048 attn / 3072 ffn.
+    // Both weight dtypes: the shipped GGUFs are BF16. mul_mat args are
+    // (k, n, m) = (contraction, n_tokens, out_features).
+    // ViT: 3x QKV + out-proj (1152->1152), ffn up (->4304), ffn down (4304->)
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1152, 3696, 1152));  // ViT q/k/v/out
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1152, 3696, 1152));
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1152, 3696, 4304));  // ViT ffn up
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1152, 3696, 4304));
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 4304, 3696, 1152));  // ViT ffn down
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 4304, 3696, 1152));
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 4608, 924, 4608));   // projector mm.1
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 4608, 924, 4608));
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 4608, 924, 1024));   // projector mm.2
+    // LLM prefill (T=937): q 1024->2048, k/v 1024->256, o 2048->1024, ffn 1024<->3072
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1024, 937, 2048));
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1024, 937, 2048));
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1024, 937, 3072));
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1024, 937, 3072));
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 3072, 937, 1024));
+    // LLM decode (T=1): the per-token GEMVs, incl. the 103424-wide tied lm_head
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1024, 1, 2048));
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1024, 1, 2048));
+    add(new case_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1024, 1, 103424));   // lm_head
+    add(new case_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 1024, 1, 103424));
+    // attention: ViT is unmasked over all patches; the LLM is 16/2 GQA causal
+    add(new case_flash_attn(72, 16, 16, 3696, /*no_mask*/ true));
+    add(new case_flash_attn(128, 16, 2, 937));
 
     return v;
 }

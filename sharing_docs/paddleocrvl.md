@@ -26,16 +26,11 @@ text, n_prompt, n_gen = vl.generate_image("page.png", prompt="OCR:")
 
 ### 测试结果（RX 7900 XTX）
 
-一张 1842×388 的聊天截图，对照 llama.cpp(ROCm) 的 llama-server：
+对照**同一张卡、同一个后端**（llama.cpp + ggml-vulkan）的 llama-server，一张 1842×388 的聊天截图：
+**输出逐字一致**（同图同 prompt，`prompt_n` 都是 937）。
 
-| | vulkan-torch | llama-server |
-|---|---|---|
-| 图像 → 924 个图像 token（ViT + 投影头） | 458 ms | 含在 prefill |
-| LLM prefill（T=937） | 56 ms | 472 ms |
-| 解码 | **2.07 ms/tok**（482 tok/s） | 1.85 ms/tok |
-| 整张（937 入 + 109 出） | **0.77 s** | 0.67 s |
-
-慢在**视觉塔**（0.46 s）。**输出与 llama-server 逐字一致**（同图同 prompt，`prompt_n` 都是 937）。
+速度不列了：两边 dtype 不同（我们默认 F16，官方 GGUF 是 BF16），这么比没有控制变量。F16 相对 BF16
+的收益是同一个实现内部的对比，见下面「注意」里那条。
 
 ### 权重
 

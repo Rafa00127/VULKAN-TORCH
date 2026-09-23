@@ -48,9 +48,17 @@ def _patch_embed(w, x_img, n_w, n_h):
 
 
 def _to_heads(x, n_tok, n_head):
-    """PT [T, nh*hd] -> PT [nh, T, hd] (ggml ne=[hd,T,nh]) for flash_attn."""
-    x4 = mt.reshape(x, [n_tok, n_head, D_HEAD, 1])
-    return mt.reshape(mt.contiguous(mt.permute_pt(x4, 1, 0, 2, 3)), [n_head, n_tok, D_HEAD])
+    """PT [T, nh*hd] -> ggml ne=[hd, T, nh] for flash_attn, as a **strided view**.
+
+    No copy: the head axis simply takes a different stride over the same buffer (this is
+    what llama.cpp's clip gets from ``ggml_view_4d``). Going through
+    ``reshape -> permute -> contiguous`` instead was a transposing copy of every Q/K/V,
+    ~27 ms per image / 9.5% of the vision tower.
+
+    The element size is F32 here (the source is a ``linear``/``rope`` output), so the
+    strides are 4-byte based.
+    """
+    return mt.view_3d(x, D_HEAD, n_tok, n_head, n_head * D_HEAD * 4, D_HEAD * 4, 0)
 
 
 def _layer(w, li, x, vpos, n_tok):

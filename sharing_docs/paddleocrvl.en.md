@@ -29,17 +29,13 @@ takes any prefix). Greedy sampling only.
 
 ### Some Test Results (RX 7900 XTX)
 
-A 1842x388 chat screenshot, against a llama-server on llama.cpp (ROCm):
+Against a llama-server on **the same card and the same backend** (llama.cpp + ggml-vulkan), on a
+1842x388 chat screenshot: **output is byte-identical** (same image, same prompt, `prompt_n` 937 on
+both sides).
 
-| | vulkan-torch | llama-server |
-|---|---|---|
-| image -> 924 image tokens (ViT + projector) | 458 ms | inside prefill |
-| LLM prefill (T=937) | 56 ms | 472 ms |
-| decode | **2.07 ms/tok** (482 tok/s) | 1.85 ms/tok |
-| the whole screenshot (937 in + 109 out) | **0.77 s** | 0.67 s |
-
-The **vision tower** is the slow part (0.46 s). **Output is byte-identical to llama-server** (same
-image, same prompt, `prompt_n` 937 on both sides).
+No speed table: the two sides run different dtypes (ours defaults to F16, the official GGUF is
+BF16), so it would not be a controlled comparison. The F16-vs-BF16 gain is an A/B inside one
+implementation — it is in the Notes below.
 
 ### Weights
 
