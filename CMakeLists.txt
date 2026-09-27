@@ -65,9 +65,9 @@ endif()
 add_executable(test_matmul tests/test_matmul.cpp)
 target_link_libraries(test_matmul PRIVATE vulkantorch_core)
 
-# graph-cache replay nondeterminism reproducer (diagnostic)
-add_executable(repro_graphcache tests/repro_graphcache.cpp)
-target_link_libraries(repro_graphcache PRIVATE vulkantorch_core)
+# tests/repro_graphcache.cpp is a local-only diagnostic: `tests/*` is gitignored (except
+# test_matmul.cpp above), so referencing it here breaks `cmake` on a fresh clone. Re-add
+# the target by hand if you want that reproducer.
 
 # mirrors bench/bench_py.py and example/CSharp/VulkanTorch.Bench
 add_executable(bench_cpp bench/bench_cpp.cpp)
