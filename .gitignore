@@ -53,3 +53,10 @@ tests/*
 # C# build output
 bin/
 obj/
+
+# HIP/ROCm backend sources — a local A/B convenience, not shipped (the library
+# ships Vulkan + CPU). Regenerate by copying ggml-cuda/ and ggml-hip/ out of an
+# upstream ggml tree; build-hip.bat drives that build.
+third_party/ggml/src/ggml-cuda/
+third_party/ggml/src/ggml-hip/
+build-hip.bat

@@ -446,6 +446,8 @@ elseif (GGML_CPU)
     ggml_add_cpu_backend_variant_impl("")
 endif()
 
+ggml_add_backend(CUDA)
+ggml_add_backend(HIP)
 ggml_add_backend(Vulkan)
 
 foreach (target ggml-base ggml)
