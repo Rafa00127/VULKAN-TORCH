@@ -219,4 +219,13 @@ def wavlm_encoder(w, x):
     acc = outs[0]
     for o in outs[1:]:
         acc = mt.add(acc, o)
-    return mt.scale(acc, 1.0 / WAVLM_LAYERS)  # PT [T, 768]
+    mean = mt.scale(acc, 1.0 / WAVLM_LAYERS)  # PT [T, 768]
+
+    # config.semantic_downsample_factor (= 2): keep every other frame. WavLM runs at
+    # 16 kHz/320 = 50 fps where the acoustic branch is 24 kHz/960 = 25 fps, and the tokenizer
+    # decimates to match (codec.py `semantic_features[:, ::2, :]`). Without it t_sem is 2x
+    # t_ac, and encode_ref "fixes" that by padding the acoustic input to 2x: 379 codes for a
+    # 7.6 s reference instead of 190, with two different moments paired in every frame.
+    # Strided view (nb1 = 2 frames) -> contiguous, because the conv behind it im2cols.
+    return mt.contiguous(mt.view_2d(mean, mean.shape[1], (mean.shape[0] + 1) // 2,
+                                    2 * mean.shape[1] * 4, 0))

@@ -70,10 +70,13 @@ class HiggsTTS:
             wav = librosa.resample(wav, orig_sr=sample_rate, target_sr=_AC_RATE).astype(np.float32)
         sem = np.pad(librosa.resample(wav, orig_sr=_AC_RATE, target_sr=_SEM_RATE).astype(np.float32),
                      (160, 160))
-        t_sem = _fe_len(len(sem))
+        t_sem = (_fe_len(len(sem)) + 1) // 2      # after the /2 decimation in wavlm_encoder
         t_ac = _ac_len(len(wav))
-        pad = t_sem - t_ac
-        pcm = np.pad(wav, ((pad // 2) * _HOP, (pad - pad // 2) * _HOP)) if pad > 0 else wav
+        # encode() pads a fixed hop/2 on EACH side (codec.py: self.pad = hop_length // 2),
+        # which is what adds exactly the one missing frame. Splitting whole frames instead
+        # left the acoustic stream half a frame out of step with the semantic one, and the
+        # RVQ then quantised mismatched pairs.
+        pcm = np.pad(wav, (_HOP // 2, _HOP // 2)) if t_sem != t_ac else wav
 
         g = mt.Graph(self.rt, self.dev)
         g.enter()

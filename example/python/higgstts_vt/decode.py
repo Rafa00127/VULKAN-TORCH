@@ -58,7 +58,10 @@ def dac_decode(rt, w, codes):
     x = mt.snake_1d(x, w["codec.ac_dec.snake1.alpha"])
     im = mt.im2col_rafa(x, 7, 1, 3, 1)                                  # ne=[224, T]
     w2d = mt.reshape(w["codec.ac_dec.conv2.weight"], [1, 32 * 7])       # PT [1,224] ne=[224,1]
-    x = mt.add(mt.mul_mat(im, w2d), w["codec.ac_dec.conv2.bias"])       # ne=[T,1]
+    # Via linear, so the weight is src0: it is F16, and both CUDA and CPU reject an F16 src1
+    # (the reversed mul_mat(im, w) only works because Vulkan tolerates it). Cout==1, so the
+    # operand swap's transposed result reads back the same T samples in the same order.
+    x = mt.add(mt.linear(im, w2d), w["codec.ac_dec.conv2.bias"])        # ne=[1,T]
     c = mt.contiguous(x)
     c.mark_output()
     g.exit()
