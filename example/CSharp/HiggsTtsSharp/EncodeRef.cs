@@ -176,7 +176,21 @@ public static class EncodeRef
         }
         var acc = outs[0];
         for (int i = 1; i < outs.Length; i++) acc = Ops.Add(acc, outs[i]);
-        return Ops.Scale(acc, 1f / WavlmLayers);
+        // Mean over layers, then decimate time by config.semantic_downsample_factor (= 2):
+        // the WavLM branch runs at 16 kHz/320 = 50 fps where the acoustic branch is
+        // 24 kHz/960 = 25 fps, and the tokenizer takes every other frame to bring it down
+        // to 25 (codec.py `semantic_features[:, ::2, :]`). Without this the semantic stream
+        // carries twice the acoustic's frames, and encode()'s length check "fixes" that by
+        // padding the acoustic input to 2x — which is where a 7.6 s reference turned into
+        // 379 codes instead of 190, with the two branches covering different spans.
+        var mean = Ops.Scale(acc, 1f / WavlmLayers);
+        long d = mean.Shape[1];                  // time is unchanged by every WavLM layer
+        var view = Ops.View2d(mean, d, (t + 1) / 2, (ulong)(2 * d * 4), 0);  // F32 activations
+        // nb1 = 2 rows deep, so this is a strided view: Contiguous really does the
+        // ggml_cont copy (it only short-circuits when the view is already dense), which
+        // the Conv1d behind SemanticEncoder needs anyway since it im2cols its input.
+        // Scale(view, 1) is NOT usable here — the CPU kernel asserts a contiguous src0.
+        return Ops.Contiguous(view);
     }
 
     private static Tensor AcousticEncoder(HiggsWeights w, Tensor x)
@@ -288,15 +302,22 @@ public static class EncodeRef
         var semPad = new float[sem.Length + 320];
         Array.Copy(sem, 0, semPad, 160, sem.Length);
 
-        int tSem = FeLen(semPad.Length);
+        // The semantic branch is decimated by 2 before SemanticEncoder (see WavlmEncoder),
+        // so its frame count is half the raw 50 fps count — that, not the raw one, is what
+        // the acoustic branch has to line up with.
+        int tSem = (FeLen(semPad.Length) + 1) / 2;
         int tAc = AcLen(wav.Length);
-        int pad = tSem - tAc;
         float[] pcm;
-        if (pad > 0)
+        if (tSem != tAc)
         {
-            int left = pad / 2 * Hop, right = (pad - pad / 2) * Hop;
-            pcm = new float[wav.Length + left + right];
-            Array.Copy(wav, 0, pcm, left, wav.Length);
+            // encode() pads a fixed hop_length/2 on EACH side (codec.py:478/530), which is
+            // what adds exactly one frame and lifts the acoustic branch to the semantic's
+            // count. It is a half-frame shift, not pad*Hop samples split by parity: padding
+            // whole frames instead puts the acoustic stream half a frame out of step with
+            // the semantic one, and the RVQ then quantises mismatched pairs — that was worth
+            // ~82% of the codes.
+            pcm = new float[wav.Length + Hop];
+            Array.Copy(wav, 0, pcm, Hop / 2, wav.Length);
         }
         else pcm = wav;
 

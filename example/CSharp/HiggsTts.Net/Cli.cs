@@ -112,7 +112,7 @@ internal static class Cli
 
         string mode = "synth", refText = "", text = "";
         string? model = null, refWav = null, outPath = null, tokenizer = null, codesFile = null,
-            f32Out = null, codesOut = null;
+            refCodesFile = null, f32Out = null, codesOut = null;
         float temperature = 0.9f;
         int topk = 50, seed = 42, maxSteps = 0;   // 0 = predict from text length
         int lookahead = 0, stepFrames = 0;        // 0 = library defaults
@@ -128,6 +128,7 @@ internal static class Cli
             {
                 case "--model": model = args[++i]; break;
                 case "--codes": codesFile = args[++i]; break;
+                case "--ref-codes": refCodesFile = args[++i]; break;
                 case "--dump-codes": codesOut = args[++i]; break;
                 case "--f32": f32Out = args[++i]; break;
                 case "--ref-wav": refWav = args[++i]; break;
@@ -220,11 +221,25 @@ internal static class Cli
             return 0;
         }
 
-        var wav = LoadWav(refWav, out int sr);
         sw.Restart();
-        var voice = tts.EncodeReference(wav, sr, refText);
+        ReferenceVoice voice;
+        if (refCodesFile != null)
+        {
+            // Take the codes as given (e.g. the official tokenizer's own encode_reference),
+            // so this port's ref encoder is out of the loop entirely.
+            var rc = File.ReadAllBytes(refCodesFile);
+            var rcCodes = new int[rc.Length / sizeof(int)];
+            Buffer.BlockCopy(rc, 0, rcCodes, 0, rc.Length);
+            voice = new ReferenceVoice(rcCodes, refText);
+            Console.WriteLine($"Prefill: {voice.Rows} frames x 8 codebooks (given: {refCodesFile})");
+        }
+        else
+        {
+            var wav = LoadWav(refWav, out int sr);
+            voice = tts.EncodeReference(wav, sr, refText);
+            Console.WriteLine($"Prefill: {voice.Rows} frames x 8 codebooks ({sw.Elapsed.TotalMilliseconds:F0} ms)");
+        }
         double encMs = sw.Elapsed.TotalMilliseconds;
-        Console.WriteLine($"Prefill: {voice.Rows} frames x 8 codebooks ({encMs:F0} ms)");
         Console.WriteLine($"  first: {string.Join(", ", voice.Codes.Take(8))}");
 
         if (mode == "encode")
@@ -360,6 +375,8 @@ Modes:
 Options:
   --model <gguf>       HiggsTTS GGUF (required)
   --codes <file>       'decode' input: flat int32, [T*8] row-major (what 'encode' writes)
+  --ref-codes <file>   'synth'/'encode': skip encoding --ref-wav and use these RVQ codes
+                       instead (same flat int32 [T*8] layout)
   --dump-codes <file>  'synth': also write the generated codes (flat int32 [T*8]), so the
                        AR output can be replayed through 'decode' / --stream for A/B
   --tokenizer <json>   override the BPE tokenizer with an HF tokenizer.json
