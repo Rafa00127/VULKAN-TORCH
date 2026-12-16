@@ -207,7 +207,7 @@ For the long-audio synth above (~550 frames / 21.5 s audio), the RTFs: **C++ 0.2
 
 ## Example Models
 
-Four small-model ports (two TTS + two OCR) — the code lives in `example/`, the docs in
+Five model ports (two TTS + two OCR + one ASR) — the code lives in `example/`, the docs in
 `sharing_docs/`:
 
 → **[sharing_docs/example-models.en.md](sharing_docs/example-models.en.md)** — overview (summary,
@@ -219,6 +219,7 @@ speed, weight downloads)
 | IndexTTS 2.5 | C# | [sharing_docs/indextts.en.md](sharing_docs/indextts.en.md) |
 | PP-OCRv6 | Python | [sharing_docs/paddleocr.en.md](sharing_docs/paddleocr.en.md) |
 | PaddleOCR-VL 1.6 | Python | [sharing_docs/paddleocrvl.en.md](sharing_docs/paddleocrvl.en.md) |
+| Cohere Transcribe 2.0 | Python | [sharing_docs/cohere_asr.en.md](sharing_docs/cohere_asr.en.md) |
 
 ---
 

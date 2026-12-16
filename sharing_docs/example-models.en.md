@@ -2,7 +2,7 @@
 
 **🌏 Language / 语言:** [中文](example-models.md) · **English**
 
-The repo ports four small models (two TTS, two OCR) using
+The repo ports five models (two TTS, two OCR, one ASR) using
 [vulkantorch / VulkanTorch.Net](../README.en.md). Each gets one short paragraph and the
 findings here; **the details live in each model's own md**.
 
@@ -14,6 +14,7 @@ findings here; **the details live in each model's own md**.
 | IndexTTS 2.5 — zero-shot cloning + emotion | C# | [indextts.en.md](indextts.en.md) |
 | PP-OCRv6 — text detection + recognition | Python | [paddleocr.en.md](paddleocr.en.md) |
 | PaddleOCR-VL 1.6 — whole-page OCR / tables / formulas | Python | [paddleocrvl.en.md](paddleocrvl.en.md) |
+| Cohere Transcribe 2.0 — 14-language ASR + word/sentence timestamps | Python | [cohere_asr.en.md](cohere_asr.en.md) |
 
 ---
 
@@ -62,9 +63,9 @@ A port of PaddleOCR's **PP-OCRv6_medium_det / _rec**, Python-only
 a whole region) in, text out — page segmentation is the caller's job.
 
 Recognition is rec-only by default; `det=True` detects boxes first. Transcripts agree with the
-CPU baseline **99.95%** of the time, it's **7–14× faster than the CPU pipeline**, and at a fixed
-input size it matches — or even outspeeds — PyTorch (ROCm) a tiny little bit on my device
-(0.084 s vs 0.10 s).
+CPU baseline **99.95%** of the time, it's **7–15× faster than the CPU pipeline**, within a few
+percent of PyTorch (ROCm) on new input sizes, and faster at a fixed input size (0.076 s vs
+0.12 s).
 
 ---
 
@@ -80,3 +81,21 @@ A 0.3B **vision-language model** (ERNIE-4.5-0.3B plus a modified SigLIP tower), 
 
 Output is **byte-identical** to a llama-server on llama.cpp (ROCm); a 937-token screenshot takes
 0.77 s (the vision tower is 0.46 s of that, decode is 482 tok/s steady-state).
+
+---
+
+## Cohere Transcribe 2.0
+
+> - **Details** — **[cohere_asr.en.md](cohere_asr.en.md)**
+> - **Weights** — [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (BF16 safetensors, ~4.3 GB, direct from upstream)
+> - **Upstream** — [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+
+A 2B Conformer encoder-decoder ASR (14 languages, verbatim/clean, 10 ms word timestamps, forced
+alignment), Python-only ([`example/python/cohere_asr_vt/`](../example/python/cohere_asr_vt/)), with a
+PyQt6 GUI (single file / folder batch -> SRT; all audio decoding in memory via librosa/ffmpeg pipe, no
+temporary files).
+
+Single-stream RX 7900 XTX: 29.5 min Japanese episode with word/sentence timestamps **16.1 s (f32) /
+14.7 s (f16)** (~110–120× real time); 4.8 min Chinese 3.8–4.2 s; 10 s clips 86–110× (f16, 72–88× with
+timestamps). Output matches original transformers (5 FLEURS samples token/text identical); use
+`--dtype f32` for timestamps.

@@ -2,7 +2,7 @@
 
 **🌏 Language / 语言:** **中文** · [English](example-models.en.md)
 
-仓库里用 [vulkantorch / VulkanTorch.Net](../README.md) 移植了四个小模型（两个 TTS、两个 OCR）。
+仓库里用 [vulkantorch / VulkanTorch.Net](../README.md) 移植了五个模型（两个 TTS、两个 OCR、一个 ASR）。
 这里每个只写一段简介和结论，**详细内容在各自的 md 里**。
 
 ## 目录
@@ -13,6 +13,7 @@
 | IndexTTS 2.5 — 零样本克隆 + 情绪 | C# | [indextts.md](indextts.md) |
 | PP-OCRv6 — 文本检测 + 识别 | Python | [paddleocr.md](paddleocr.md) |
 | PaddleOCR-VL 1.6 — 整页 OCR / 表格 / 公式 | Python | [paddleocrvl.md](paddleocrvl.md) |
+| Cohere Transcribe 2.0 — 14 语言 ASR + 词/句级时间戳 | Python | [cohere_asr.md](cohere_asr.md) |
 
 ---
 
@@ -57,7 +58,8 @@ PaddleOCR 的 **PP-OCRv6_medium_det / _rec** 移植，只做了 Python 端
 （或一整块区域），输出文本——整页怎么切行是调用方的事。
 
 识别默认只跑 rec，`det=True` 才先检测再识别。识别结果与 CPU 版一致率 **99.95%**，
-比 CPU 流水线快 **7~14×**，固定输入尺寸下和 PyTorch(ROCm) 打平甚至更快一丢丢（0.084 s vs 0.10 s）。
+比 CPU 流水线快 **7~15×**；新输入尺寸下与 PyTorch(ROCm) 相差 2~8%，固定输入尺寸下更快
+（B：0.076 s vs 0.12 s）。
 
 ---
 
@@ -73,3 +75,19 @@ PaddleOCR 的 **PP-OCRv6_medium_det / _rec** 移植，只做了 Python 端
 
 输出与 llama.cpp(ROCm) 的 llama-server **逐字一致**；整张 937 token 的截图 0.77 s
 （视觉塔占 0.46 s，解码稳态 482 tok/s）。
+
+---
+
+## Cohere Transcribe 2.0
+
+> - **详细文档** —— **[cohere_asr.md](cohere_asr.md)**
+> - **权重** —— [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)（BF16 safetensors，约 4.3 GB，直接用上游）
+> - **上游** —— [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+
+2B 的 Conformer encoder-decoder ASR（14 语言、verbatim/clean、10 ms 词级时间戳、强制对齐），
+Python 端（[`example/python/cohere_asr_vt/`](../example/python/cohere_asr_vt/)），带 PyQt6 GUI
+（单文件/批量出 SRT；音频解码全在内存，librosa/ffmpeg 管道，不写临时文件）。
+
+单流 RX 7900 XTX：29.5 min 日语全集带词/句时间戳 **16.1 s（f32）/ 14.7 s（f16）**（~110–120× 实时）；
+中文 4.8 min 3.8–4.2 s；10 s 片段 86–110×（f16，带时间戳 72–88×）。输出与原版 transformers 对齐
+（5 条 FLEURS 样本 token/文本一致）；带时间戳建议用 `--dtype f32`。
