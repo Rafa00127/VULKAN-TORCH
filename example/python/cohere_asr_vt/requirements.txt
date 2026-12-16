@@ -1,0 +1,13 @@
+# Third-party deps for the Cohere Transcribe 2.0 example.
+# vulkantorch itself is not installable: build it (build_win.py / build.sh) and
+# import cohere_asr_vt, which puts the repo root on sys.path.
+numpy
+soundfile
+soxr
+tokenizers
+
+# GUI (gui.py). Audio files are decoded with librosa; video / unsupported audio
+# are decoded by ffmpeg piped to stdout (install ffmpeg and put it on PATH, or
+# set FFMPEG_BIN / COHERE_ASR_FFMPEG). Nothing is written to disk except the .srt.
+PyQt6
+librosa

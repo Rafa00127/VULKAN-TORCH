@@ -1,4 +1,5 @@
 build/
+dist/
 build-*/
 *.log
 *.pyc
@@ -28,6 +29,7 @@ data/*
 tools/*
 !tools/convert/
 !tools/quantize/
+!tools/build_manga_translator.py
 
 # converted model weights (GGUF) — regenerate with tools/convert/convert_*.py
 # (exclude the contents, not the dir: git cannot re-include a file under an
@@ -60,3 +62,13 @@ obj/
 third_party/ggml/src/ggml-cuda/
 third_party/ggml/src/ggml-hip/
 build-hip.bat
+
+# manga translator local config / cache (may contain an API key)
+manga_translator_config.json
+manga_translate_cache.json
+
+# local manual-test media (videos / wavs used for ASR testing)
+/test_audio/
+
+# local clangd index cache
+.cache/
