@@ -69,6 +69,15 @@ def main(argv=None):
     t0 = time.time()
     if a.text_image:
         text, n_prompt, n_gen = vl.generate(a.image, None, a.max_tokens)
+    elif prompt == "Spotting:":
+        # spotting returns per-line boxes; print "text\t[x1,y1,x2,y2]" in source pixels
+        items, n_prompt, n_gen = vl.spotting(a.image, a.max_tokens)
+        lines = []
+        for it in items:
+            box = it["box"]
+            bs = ("[%d,%d,%d,%d]" % tuple(round(v) for v in box)) if box else "[]"
+            lines.append(f"{it['text']}\t{bs}")
+        text = "\n".join(lines) + ("\n" if lines else "")
     else:
         text, n_prompt, n_gen = vl.generate_image(a.image, prompt, a.max_tokens)
 

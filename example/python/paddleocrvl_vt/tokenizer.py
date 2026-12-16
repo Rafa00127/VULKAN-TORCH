@@ -173,11 +173,13 @@ class SpmTokenizer:
                 out.extend(self._encode_fragment(frag.replace(b" ", SPACE_MARK)))
         return out
 
-    def piece(self, tok):
-        """Token id -> raw bytes (▁ unescaped, control tokens render as nothing)."""
+    def piece(self, tok, keep_special=False):
+        """Token id -> raw bytes (▁ unescaped). Control tokens render as nothing unless
+        ``keep_special`` is set, in which case their literal name (``<|LOC_46|>``) is
+        emitted -- that is how the spotting coordinates come out of the model."""
         t = self.tokens[tok]
         if self.types[tok] == CONTROL:
-            return b""
+            return t if keep_special else b""
         if self.types[tok] == BYTE:
             return bytes([self._byte_to_id_rev(t)])
         return t.replace(SPACE_MARK, b" ")
@@ -186,6 +188,6 @@ class SpmTokenizer:
     def _byte_to_id_rev(t):
         return int(t[3:5], 16)
 
-    def decode(self, ids):
+    def decode(self, ids, keep_special=False):
         """Token ids -> str, the same way llama.cpp detokenizes a completion."""
-        return b"".join(self.piece(i) for i in ids).decode("utf-8", errors="replace")
+        return b"".join(self.piece(i, keep_special) for i in ids).decode("utf-8", errors="replace")

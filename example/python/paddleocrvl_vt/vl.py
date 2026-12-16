@@ -9,6 +9,8 @@ verbatim; ``mtmd`` splits on that marker and wraps the image in
 
     <|begin_of_sentence|> User: <|IMAGE_START|> <image embeddings> <|IMAGE_END|> OCR:\\n Assistant:\\n
 """
+import re
+
 import numpy as np
 
 import vulkantorch as mt
@@ -161,15 +163,9 @@ class PaddleOCRVL:
 
     # ---- public -----------------------------------------------------------------
 
-    def generate(self, text, img_hwc=None, max_new_tokens=4096):
-        """Greedy decode. ``img_hwc`` is a preprocessed uint8 HWC array (or None for a
-        text-only prompt). Returns (text, n_prompt_tokens, n_generated)."""
-        if img_hwc is None:
-            img_emb, n_tok_x, n_tok_y = None, 1, 1
-        else:
-            img_emb, n_tok_x, n_tok_y = self.image_embeds(img_hwc)
-        prefix_ids, suffix_ids = self._prompt_ids(text, img_hwc is not None)
-
+    def _run_greedy(self, prefix_ids, suffix_ids, img_emb, n_tok_x, n_tok_y,
+                    max_new_tokens):
+        """Prefill + bucket-cached greedy decode. Returns (out_ids, n_prompt)."""
         n_img = 0 if img_emb is None else img_emb.shape[0]
         T = len(prefix_ids) + n_img + len(suffix_ids)
         # The decode graph reads a whole bucket-sized window, so the cache must be at
@@ -209,7 +205,90 @@ class PaddleOCRVL:
             logits = np.frombuffer(ent["logits"].to_bytes(), dtype=np.float32).reshape(-1)
             pos_next += 1
             n_past += 1
+        return out_ids, T
+
+    def generate(self, text, img_hwc=None, max_new_tokens=4096):
+        """Greedy decode. ``img_hwc`` is a preprocessed uint8 HWC array (or None for a
+        text-only prompt). Returns (text, n_prompt_tokens, n_generated)."""
+        if img_hwc is None:
+            img_emb, n_tok_x, n_tok_y = None, 1, 1
+        else:
+            img_emb, n_tok_x, n_tok_y = self.image_embeds(img_hwc)
+        prefix_ids, suffix_ids = self._prompt_ids(text, img_hwc is not None)
+        out_ids, T = self._run_greedy(prefix_ids, suffix_ids, img_emb, n_tok_x, n_tok_y,
+                                      max_new_tokens)
         return self.tok.decode(out_ids), T, len(out_ids)
+
+    # ---- spotting ----------------------------------------------------------------
+
+    _LOC_NAME = re.compile(rb"^<\|LOC_(\d+)\|>$")
+
+    def _parse_spotting(self, ids):
+        """Token ids -> [(text, quad_norm | None)].
+
+        ``Spotting:`` writes each text line followed by eight ``<|LOC_n|>`` control
+        tokens: the four corners ``(x1,y1) (x2,y1) (x2,y2) (x1,y2)`` in 0..1000 of the
+        processed canvas. Those tokens are CONTROL type, so the plain decoder drops
+        them; here they are read straight from the ids (no text round-trip)."""
+        items = []
+        text = bytearray()
+        nums = []
+        for tok in ids:
+            if self.tok.types[tok] == 3:                    # CONTROL
+                m = self._LOC_NAME.match(self.tok.tokens[tok])
+                if m:
+                    nums.append(int(m.group(1)))
+                    if len(nums) == 8:
+                        items.append((bytes(text).decode("utf-8", "replace").strip(), nums))
+                        text = bytearray()
+                        nums = []
+                # <|LOC_BEGIN|>/<|LOC_END|>/<|LOC_SEP|> and friends carry nothing here
+            else:
+                text += self.tok.piece(tok)
+        tail = bytes(text).decode("utf-8", "replace").strip()
+        if tail:
+            items.append((tail, None))
+        return items
+
+    def spotting(self, image, max_new_tokens=2048, max_pixels=None):
+        """PaddleOCR-VL text spotting: -> (items, n_prompt_tokens, n_generated).
+
+        ``items`` is a list of dicts::
+
+            {"text": str,
+             "quad_norm": [x1,y1,x2,y1,x2,y2,x1,y2] | None,   # 0..1000, as emitted
+             "box_norm": [x1,y1,x2,y2] | None,                # axis-aligned, 0..1000
+             "box": [x1,y1,x2,y2] | None}                     # pixels, original image
+
+        Preprocessing follows the official spotting recipe (2x LANCZOS upscale when
+        both sides are under 1500 px, 1.6 MP pixel budget). ``image`` may be a path,
+        a PIL image or a uint8 HWC array."""
+        from PIL import Image
+        if isinstance(image, (str, bytes)) or hasattr(image, "__fspath__"):
+            with Image.open(image) as im:
+                pil = im.convert("RGB")
+        elif isinstance(image, np.ndarray):
+            pil = Image.fromarray(image)
+        else:
+            pil = image
+        img, meta = preproc.prepare_image_spotting(
+            pil, self.min_pixels,
+            preproc.SPOTTING_MAX_PIXELS if max_pixels is None else max_pixels,
+            return_meta=True)
+        img_emb, n_tok_x, n_tok_y = self.image_embeds(img)
+        prefix_ids, suffix_ids = self._prompt_ids("Spotting:", True)
+        ids, T = self._run_greedy(prefix_ids, suffix_ids, img_emb, n_tok_x, n_tok_y,
+                                  max_new_tokens)
+        items = []
+        for text, nums in self._parse_spotting(ids):
+            d = {"text": text, "quad_norm": nums, "box_norm": None, "box": None}
+            if nums:
+                xs, ys = nums[0::2], nums[1::2]
+                box_norm = [min(xs), min(ys), max(xs), max(ys)]
+                d["box_norm"] = box_norm
+                d["box"] = preproc.norm_box_to_source(box_norm, meta)
+            items.append(d)
+        return items, T, len(ids)
 
     def read(self, image, prompt="OCR:", max_new_tokens=4096):
         """PIL image / uint8 HWC array / path -> ``(text, n_prompt, n_generated)``.

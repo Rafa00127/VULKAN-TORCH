@@ -17,6 +17,6 @@ MODEL_DIR = os.environ.get("PADDLEOCRVL_MODEL_DIR") or os.path.join(ROOT, "model
 
 # A relative --model/--mmproj on the command line is resolved against this dir.
 DEFAULT_GGUF = os.environ.get("PADDLEOCRVL_GGUF",
-                              os.path.join(MODEL_DIR, "PaddleOCR-VL-1.6-GGUF.gguf"))
+                              os.path.join(MODEL_DIR, "PaddleOCR-VL-1.8-GGUF.gguf"))
 DEFAULT_MMPROJ = os.environ.get("PADDLEOCRVL_MMPROJ",
-                                os.path.join(MODEL_DIR, "PaddleOCR-VL-1.6-GGUF-mmproj.gguf"))
+                                os.path.join(MODEL_DIR, "PaddleOCR-VL-1.8-GGUF-mmproj.gguf"))

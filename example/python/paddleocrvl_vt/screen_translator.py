@@ -10,8 +10,8 @@ prefix — is in the config file (extra keys on top of the shell's):
 
     "task":      "OCR:",               # the task prefix (see TASKS)
     "model_dir": "",                   # dir holding both GGUFs; "" = repo default
-    "model":     "",                   # "" = <model_dir>/PaddleOCR-VL-1.6-GGUF.gguf
-    "mmproj":    "",                   # "" = <model_dir>/PaddleOCR-VL-1.6-GGUF-mmproj.gguf
+    "model":     "",                   # "" = <model_dir>/PaddleOCR-VL-1.8-GGUF.gguf
+    "mmproj":    "",                   # "" = <model_dir>/PaddleOCR-VL-1.8-GGUF-mmproj.gguf
     "max_tokens": 1024,                # decode budget per capture
 
 It resolves to an existing <repo>/data/paddleocrvl/screen_translator.json, else to
@@ -57,8 +57,8 @@ class VlBackend(Backend):
             "settings_model_file": "主模型",
             "settings_mmproj_file": "视觉塔 (mmproj)",
             "ph_model_dir": "留空 = 仓库默认 model/paddleocrvl",
-            "ph_model_file": "留空 = 目录里的 PaddleOCR-VL-1.6-GGUF.gguf",
-            "ph_mmproj_file": "留空 = 目录里的 PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
+            "ph_model_file": "留空 = 目录里的 PaddleOCR-VL-1.8-GGUF.gguf",
+            "ph_mmproj_file": "留空 = 目录里的 PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
             "settings_max_tokens": "每帧最多输出 token",
         },
         "en": {
@@ -72,8 +72,8 @@ class VlBackend(Backend):
             "settings_model_file": "Model",
             "settings_mmproj_file": "Vision tower (mmproj)",
             "ph_model_dir": "empty = repo default model/paddleocrvl",
-            "ph_model_file": "empty = PaddleOCR-VL-1.6-GGUF.gguf in that dir",
-            "ph_mmproj_file": "empty = PaddleOCR-VL-1.6-GGUF-mmproj.gguf in that dir",
+            "ph_model_file": "empty = PaddleOCR-VL-1.8-GGUF.gguf in that dir",
+            "ph_mmproj_file": "empty = PaddleOCR-VL-1.8-GGUF-mmproj.gguf in that dir",
             "settings_max_tokens": "Max output tokens per capture",
         },
     }
@@ -88,8 +88,8 @@ class VlBackend(Backend):
         if not d:
             return (cfg.get("model") or _paths.DEFAULT_GGUF,
                     cfg.get("mmproj") or _paths.DEFAULT_MMPROJ)
-        return (cfg.get("model") or os.path.join(d, "PaddleOCR-VL-1.6-GGUF.gguf"),
-                cfg.get("mmproj") or os.path.join(d, "PaddleOCR-VL-1.6-GGUF-mmproj.gguf"))
+        return (cfg.get("model") or os.path.join(d, "PaddleOCR-VL-1.8-GGUF.gguf"),
+                cfg.get("mmproj") or os.path.join(d, "PaddleOCR-VL-1.8-GGUF-mmproj.gguf"))
 
     def reload_key(self, cfg):
         return self._paths(cfg)

@@ -41,18 +41,20 @@ three run the same weights, so it's not ground-truth accuracy.
 
 | input | mode | vulkan-torch (new input size) | vulkan-torch (cached) | PyTorch (ROCm) | CPU | match vk/pt |
 |---|---|---|---|---|---|---|
-| A | rec | **1.2 s** | — | 1.0 s | 16.2 s | **99.95 / 100 %** |
-| A | det+rec | **2.8 s** | — | 2.3 s | 38.6 s | **98.9 / 99.0 %** |
-| B | det+rec | **0.12 s** | **0.084 s** | 0.10 s | 0.8 s | **100 / 100 %** |
+| A | rec | **1.13 s** | **1.06 s** | 1.05 s | 17.5 s | **99.95 / 100 %** |
+| A | det+rec | **2.71 s** | **2.62 s** | 2.65 s | 39.9 s | **98.9 / 99.0 %** |
+| B | det+rec | **0.12 s** | **0.076 s** | 0.12 s | 0.85 s | **100 / 100 %** |
 
 A is a page whose lines are pre-cut (125 lines, rec and det+rec per line); B is a screenshot
 run as a whole-image det+rec.
 
 vulkan-torch builds a compute graph on every new input size, which costs a little extra
-versus eager PyTorch. In fixed-shape recognition — video subtitles, galgame dialogue, anything
-where the crop size repeats — there is **no gap** (B: 0.084 s vs torch 0.10 s).
+versus eager PyTorch; on A it is now within a few percent (rec 1.13 vs 1.05 s, det+rec 2.71
+vs 2.65 s). In fixed-shape recognition — video subtitles, galgame dialogue, anything where
+the crop size repeats — it is **faster** (B: 0.076 s vs torch 0.12 s).
 
-**7–14× faster than the CPU pipeline** in every case. The trade is that vulkan-torch runs on
+**7–15× faster than the CPU pipeline** in every case. Overall it is now in the same league as
+"real torch" — slightly behind on new input sizes, ahead on fixed shapes — while running on
 any Vulkan GPU with **no ROCm or CUDA**.
 
 Where any of them differ it's a few punctuation/quote glyphs, not content.
@@ -121,6 +123,8 @@ Settings (hotkey, LLM endpoint, UI language, …) live in `data/ocr/screen_trans
 - **Default F32 — keep it.** More accurate, and f16 is not faster.
 - **CTC is decoded on the GPU.**
 - **det matches PaddleOCR.**
-- **Convolutions run on matrix cores** (2026-09): the fused conv path is ~2.1× faster on
-  det's 9×9 kernels. Mind the measurement setup if you re-run it: weights pre-loaded, line
-  segmentation outside the timing, and A/B interleaved.
+- **Convolutions run on matrix cores** (two kernel passes, 2026-09 / 2026-12): det's 9×9
+  kernels went from 11.5 ms to ~2.4 ms (~48 TFLOPS, vs torch's ~45 on the same bench); 1×1
+  pointwise is ~2× faster than torch, while large-channel 3×3 is still 20–28% behind. Mind the
+  measurement setup: weights pre-loaded, line segmentation outside the timing, and A/B
+  interleaved.

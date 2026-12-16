@@ -6,7 +6,7 @@ SigLIP vision tower and its mlp_AR projector — because the two consume the sam
 There is no Python reference for this model.
 
     from paddleocrvl_vt import PaddleOCRVL
-    vl = PaddleOCRVL("PaddleOCR-VL-1.6-GGUF.gguf", "...-mmproj.gguf")
+    vl = PaddleOCRVL("PaddleOCR-VL-1.8-GGUF.gguf", "...-mmproj.gguf")
     print(vl.generate_image("page.png")[0])
 """
 from .vl import PaddleOCRVL

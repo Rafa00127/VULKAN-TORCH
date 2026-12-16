@@ -80,10 +80,14 @@ def resize_bilinear(img, target_w, target_h):
     return (top + (bottom - top) * yf).astype(np.uint8)
 
 
-def prepare_image(img, min_pixels, max_pixels):
+def prepare_image(img, min_pixels, max_pixels, return_meta=False):
     """PIL image -> uint8 HWC array at the resize target, matching the dyn_size
     preprocessor plus its PAD_CEIL padding (which is what `image_resize_pad`
-    defaults to for this projector, and is not overridden per-model)."""
+    defaults to for this projector, and is not overridden per-model).
+
+    With ``return_meta`` also returns the placement record (source size, canvas size,
+    content rectangle and centering offsets) that maps a normalized box on the
+    processed canvas back to the source image (see :func:`norm_box_to_source`)."""
     if img.mode != "RGB":
         img = img.convert("RGB")
     src = np.asarray(img, dtype=np.uint8)
@@ -91,7 +95,9 @@ def prepare_image(img, min_pixels, max_pixels):
     target_w, target_h = smart_size(src_w, src_h, min_pixels, max_pixels)
 
     if (target_w, target_h) == (src_w, src_h):
-        return src
+        meta = {"src_w": src_w, "src_h": src_h, "canvas_w": src_w, "canvas_h": src_h,
+                "new_w": src_w, "new_h": src_h, "off_x": 0, "off_y": 0, "upscale": 1}
+        return (src, meta) if return_meta else src
 
     scale = min(target_w / src_w, target_h / src_h)
     new_w = min(int(np.ceil(src_w * scale)), target_w)
@@ -101,7 +107,47 @@ def prepare_image(img, min_pixels, max_pixels):
     off_x = (target_w - new_w) // 2
     off_y = (target_h - new_h) // 2
     out[off_y:off_y + new_h, off_x:off_x + new_w] = resize_bilinear(src, new_w, new_h)
-    return out
+    meta = {"src_w": src_w, "src_h": src_h, "canvas_w": target_w, "canvas_h": target_h,
+            "new_w": new_w, "new_h": new_h, "off_x": off_x, "off_y": off_y, "upscale": 1}
+    return (out, meta) if return_meta else out
+
+
+# ---- spotting (official recipe: 2x LANCZOS upscale when both sides < 1500, 1.6 MP) ----
+SPOTTING_MAX_PIXELS = 2048 * 28 * 28
+SPOTTING_UPSCALE_THRESHOLD = 1500
+
+
+def prepare_image_spotting(img, min_pixels, max_pixels=SPOTTING_MAX_PIXELS,
+                           return_meta=False):
+    """PIL image -> uint8 HWC array for the ``Spotting:`` task.
+
+    Mirrors the upstream spotting preprocessing: an image whose *both* sides are
+    under 1500 px is upscaled 2x (LANCZOS) before the usual dyn-size resize, and the
+    pixel budget is 2048*28*28 (not the 1 MP of the ``OCR:`` task)."""
+    from PIL import Image
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    upscale = 1
+    if img.width < SPOTTING_UPSCALE_THRESHOLD and img.height < SPOTTING_UPSCALE_THRESHOLD:
+        img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
+        upscale = 2
+    out, meta = prepare_image(img, min_pixels, max_pixels, return_meta=True)
+    meta["upscale"] = upscale
+    return (out, meta) if return_meta else out
+
+
+def norm_box_to_source(box_norm, meta):
+    """A normalized [0, 1000] box on the processed canvas -> pixels in the *original*
+    source image (undoing the PAD_CEIL centering and the spotting 2x upscale)."""
+    x1, y1, x2, y2 = box_norm
+    sx = meta["src_w"] / meta["new_w"] / meta["upscale"]
+    sy = meta["src_h"] / meta["new_h"] / meta["upscale"]
+    ox = meta["off_x"] / meta["upscale"]
+    oy = meta["off_y"] / meta["upscale"]
+    return [x1 / 1000.0 * meta["canvas_w"] * sx - ox,
+            y1 / 1000.0 * meta["canvas_h"] * sy - oy,
+            x2 / 1000.0 * meta["canvas_w"] * sx - ox,
+            y2 / 1000.0 * meta["canvas_h"] * sy - oy]
 
 
 def to_input_tensor(img_hwc):
