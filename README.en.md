@@ -218,7 +218,7 @@ speed, weight downloads)
 | HiggsTTS v3 | C# + Python | [sharing_docs/higgstts.en.md](sharing_docs/higgstts.en.md) |
 | IndexTTS 2.5 | C# | [sharing_docs/indextts.en.md](sharing_docs/indextts.en.md) |
 | PP-OCRv6 | Python | [sharing_docs/paddleocr.en.md](sharing_docs/paddleocr.en.md) |
-| PaddleOCR-VL 1.6 | Python | [sharing_docs/paddleocrvl.en.md](sharing_docs/paddleocrvl.en.md) |
+| PaddleOCR-VL 1.8 | Python | [sharing_docs/paddleocrvl.en.md](sharing_docs/paddleocrvl.en.md) |
 | Cohere Transcribe 2.0 | Python | [sharing_docs/cohere_asr.en.md](sharing_docs/cohere_asr.en.md) |
 
 ---

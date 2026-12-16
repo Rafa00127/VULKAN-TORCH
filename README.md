@@ -215,7 +215,7 @@ c++版higgstts在本项目中就不重复造轮子了，直接用[这个项目](
 | HiggsTTS v3 | C# + Python | [sharing_docs/higgstts.md](sharing_docs/higgstts.md) |
 | IndexTTS 2.5 | C# | [sharing_docs/indextts.md](sharing_docs/indextts.md) |
 | PP-OCRv6 | Python | [sharing_docs/paddleocr.md](sharing_docs/paddleocr.md) |
-| PaddleOCR-VL 1.6 | Python | [sharing_docs/paddleocrvl.md](sharing_docs/paddleocrvl.md) |
+| PaddleOCR-VL 1.8 | Python | [sharing_docs/paddleocrvl.md](sharing_docs/paddleocrvl.md) |
 | Cohere Transcribe 2.0 | Python | [sharing_docs/cohere_asr.md](sharing_docs/cohere_asr.md) |
 
 ---

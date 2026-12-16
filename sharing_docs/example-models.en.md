@@ -13,7 +13,7 @@ findings here; **the details live in each model's own md**.
 | HiggsTTS v3 — a 4B TTS | C# + Python | [higgstts.en.md](higgstts.en.md) |
 | IndexTTS 2.5 — zero-shot cloning + emotion | C# | [indextts.en.md](indextts.en.md) |
 | PP-OCRv6 — text detection + recognition | Python | [paddleocr.en.md](paddleocr.en.md) |
-| PaddleOCR-VL 1.6 — whole-page OCR / tables / formulas | Python | [paddleocrvl.en.md](paddleocrvl.en.md) |
+| PaddleOCR-VL 1.8 — whole-page OCR / tables / formulas / spotting | Python | [paddleocrvl.en.md](paddleocrvl.en.md) |
 | Cohere Transcribe 2.0 — 14-language ASR + word/sentence timestamps | Python | [cohere_asr.en.md](cohere_asr.en.md) |
 
 ---
@@ -69,18 +69,21 @@ percent of PyTorch (ROCm) on new input sizes, and faster at a fixed input size (
 
 ---
 
-## PaddleOCR-VL 1.6
+## PaddleOCR-VL 1.8
 
 > - **Details** — **[paddleocrvl.en.md](paddleocrvl.en.md)**
-> - **Weights** — [PaddlePaddle/PaddleOCR-VL-1.6-GGUF](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/tree/main) (model + mmproj)
+> - **Weights** — [PaddlePaddle/PaddleOCR-VL-1.8-GGUF](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/tree/main) (model + mmproj)
 > - **Upstream** — [PaddlePaddle/PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL)
 
-A 0.3B **vision-language model** (ERNIE-4.5-0.3B plus a modified SigLIP tower), Python-only
+A 0.9B **vision-language model** (ERNIE-4.5-0.3B plus a modified SigLIP tower), Python-only
 ([`example/python/paddleocrvl_vt/`](../example/python/paddleocrvl_vt/)). Image plus a task prefix
-(`OCR:` / `Table Recognition:` / ...) in, structured text out.
+(`OCR:` / `Table Recognition:` / `Spotting:` / ...) in, structured text or text lines with boxes
+out. The 1.8 recognition VLM shares the 1.5/1.6 architecture — only weights changed (upstream's new
+PP-DocLayoutV4 layout stage is not part of this port).
 
-Output is **byte-identical** to a llama-server on llama.cpp (ROCm); a 937-token screenshot takes
-0.77 s (the vision tower is 0.46 s of that, decode is 482 tok/s steady-state).
+Output is **byte-identical** to a llama-server on llama.cpp (ROCm) (verified on the 1.6 weights); a
+937-token screenshot takes 0.77 s (the vision tower is 0.46 s of that, decode is 482 tok/s
+steady-state).
 
 ---
 

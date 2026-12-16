@@ -12,7 +12,7 @@
 | HiggsTTS v3 — 4B TTS | C# + Python | [higgstts.md](higgstts.md) |
 | IndexTTS 2.5 — 零样本克隆 + 情绪 | C# | [indextts.md](indextts.md) |
 | PP-OCRv6 — 文本检测 + 识别 | Python | [paddleocr.md](paddleocr.md) |
-| PaddleOCR-VL 1.6 — 整页 OCR / 表格 / 公式 | Python | [paddleocrvl.md](paddleocrvl.md) |
+| PaddleOCR-VL 1.8 — 整页 OCR / 表格 / 公式 / 出框 | Python | [paddleocrvl.md](paddleocrvl.md) |
 | Cohere Transcribe 2.0 — 14 语言 ASR + 词/句级时间戳 | Python | [cohere_asr.md](cohere_asr.md) |
 
 ---
@@ -63,18 +63,19 @@ PaddleOCR 的 **PP-OCRv6_medium_det / _rec** 移植，只做了 Python 端
 
 ---
 
-## PaddleOCR-VL 1.6
+## PaddleOCR-VL 1.8
 
 > - **详细文档** —— **[paddleocrvl.md](paddleocrvl.md)**
-> - **权重** —— [PaddlePaddle/PaddleOCR-VL-1.6-GGUF](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/tree/main)（主模型 + mmproj）
+> - **权重** —— [PaddlePaddle/PaddleOCR-VL-1.8-GGUF](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/tree/main)（主模型 + mmproj）
 > - **上游** —— [PaddlePaddle/PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL)
 
-0.3B 的**视觉语言模型**（ERNIE-4.5-0.3B + 改过的 SigLIP 视觉塔），Python 端
+0.9B 的**视觉语言模型**（ERNIE-4.5-0.3B + 改过的 SigLIP 视觉塔），Python 端
 （[`example/python/paddleocrvl_vt/`](../example/python/paddleocrvl_vt/)）。喂图 + 任务前缀
-（`OCR:` / `Table Recognition:` / …），出结构化文本。
+（`OCR:` / `Table Recognition:` / `Spotting:` …），出结构化文本或带框的文字行。识别 VLM 1.8 与
+1.5/1.6 同架构、只更新权重（上游新增的 PP-DocLayoutV4 版面阶段不在这里）。
 
-输出与 llama.cpp(ROCm) 的 llama-server **逐字一致**；整张 937 token 的截图 0.77 s
-（视觉塔占 0.46 s，解码稳态 482 tok/s）。
+输出与 llama.cpp(ROCm) 的 llama-server **逐字一致**（1.6 权重时期验证）；整张 937 token 的截图
+0.77 s（视觉塔占 0.46 s，解码稳态 482 tok/s）。
 
 ---
 
