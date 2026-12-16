@@ -31,15 +31,9 @@ tools/*
 !tools/quantize/
 !tools/build_manga_translator.py
 
-# converted model weights (GGUF) — regenerate with tools/convert/convert_*.py
-# (exclude the contents, not the dir: git cannot re-include a file under an
-#  excluded directory)
-model/*
-# ...except the IndexTTS tokenizer: needed at runtime and small (~900 KB),
-# same treatment as data/ref_audio/higgs_tts_v3_tokenizer.json
-!model/indextts2.5/
-model/indextts2.5/*
-!model/indextts2.5/multilingual_zh_ja_yue_char_del.tiktoken
+# all model assets (weights / converted models / tokenizers) are local-only;
+# regenerate or download them as needed
+model/
 
 # OCR scratch: reference tensors/text, transcripts (models live in model/)
 data/ocr/
