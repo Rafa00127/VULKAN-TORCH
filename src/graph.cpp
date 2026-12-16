@@ -116,6 +116,21 @@ void Graph::set_input(ggml_tensor* node, const void* data, size_t bytes) {
     inputs_.emplace_back(node, std::move(buf));
 }
 
+void Graph::apply_matmul_prec() {
+    if (!matmul_f32acc_) return;
+    const int n = ggml_graph_n_nodes(gf_);
+    for (int i = 0; i < n; ++i) {
+        ggml_tensor* node = ggml_graph_node(gf_, i);
+        if (node->op == GGML_OP_MUL_MAT) {
+            ggml_mul_mat_set_prec(node, GGML_PREC_F32);
+        } else if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            // attention scores / AV accumulation: f16acc by default on fp16
+            // devices, f32acc with GGML_PREC_F32 (op_params[3] in the backend)
+            ggml_flash_attn_ext_set_prec(node, GGML_PREC_F32);
+        }
+    }
+}
+
 void Graph::compute() {
     // One-shot only. Re-running the scheduler's reset+alloc rewrites the graph's
     // buffers in a way that changes the RESULT on many graphs (see
@@ -127,6 +142,7 @@ void Graph::compute() {
             "allocated graph is not supported (see tests/repro_graphcache.cpp) -- use "
             "alloc_static() + compute_static() for replay.");
     }
+    apply_matmul_prec();
     ggml_backend_sched_reset(sched_);
 
     // Placement is driven by the tensors themselves (torch-style): weights live
@@ -150,6 +166,7 @@ void Graph::compute() {
 
 void Graph::alloc_static() {
     if (gallocr_ != nullptr) return;
+    apply_matmul_prec();
     gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
     if (gallocr_ == nullptr) throw std::runtime_error("Graph: ggml_gallocr_new failed");
     if (!ggml_gallocr_alloc_graph(gallocr_, gf_)) {
@@ -161,6 +178,7 @@ void Graph::compute_static() {
     if (gallocr_ == nullptr) {
         throw std::runtime_error("Graph::compute_static: call alloc_static() first");
     }
+    apply_matmul_prec();
     for (auto& [node, data] : inputs_) {
         ggml_backend_tensor_set(node, data.data(), 0, data.size());
     }

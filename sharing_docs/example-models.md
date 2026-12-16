@@ -81,13 +81,12 @@ PaddleOCR 的 **PP-OCRv6_medium_det / _rec** 移植，只做了 Python 端
 ## Cohere Transcribe 2.0
 
 > - **详细文档** —— **[cohere_asr.md](cohere_asr.md)**
-> - **权重** —— [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)（BF16 safetensors，约 4.3 GB，直接用上游）
-> - **上游** —— [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+> - **权重** —— [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)（BF16 safetensors，约 4.3 GB，直接用上游；也可转为 F16 GGUF，4.04 GB，加载 2.6 s）
 
 2B 的 Conformer encoder-decoder ASR（14 语言、verbatim/clean、10 ms 词级时间戳、强制对齐），
 Python 端（[`example/python/cohere_asr_vt/`](../example/python/cohere_asr_vt/)），带 PyQt6 GUI
 （单文件/批量出 SRT；音频解码全在内存，librosa/ffmpeg 管道，不写临时文件）。
 
-单流 RX 7900 XTX：29.5 min 日语全集带词/句时间戳 **16.1 s（f32）/ 14.7 s（f16）**（~110–120× 实时）；
-中文 4.8 min 3.8–4.2 s；10 s 片段 86–110×（f16，带时间戳 72–88×）。输出与原版 transformers 对齐
-（5 条 FLEURS 样本 token/文本一致）；带时间戳建议用 `--dtype f32`。
+单流 RX 7900 XTX：29.5 min 日语全集带词/句时间戳 **16.1 s（f32）/ ~15.1 s（f16+f32 累加，默认）**
+（~110–117× 实时）；中文 4.8 min 3.8–4.2 s；10 s 片段 86–110×（f16，带时间戳 72–88×）。输出与原版
+transformers 对齐（5 条 FLEURS 样本与官方 sample 一致）；默认 f16 权重 + f32 累加，词时间戳精度同 f32。

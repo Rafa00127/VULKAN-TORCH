@@ -91,6 +91,13 @@ PYBIND11_MODULE(_vulkantorch, m) {
         // compute() is one-shot; replaying a scheduler-allocated graph changes the result,
         // so use alloc_static() once after capture, then compute_static() every replay.
         .def("compute", &Graph::compute)
+        .def("set_matmul_f32acc", &Graph::set_matmul_f32acc, py::arg("on"),
+             "Use f32 accumulation for F16-weight compute (GGML_PREC_F32 on every\n"
+             "MUL_MAT and FLASH_ATTN_EXT node): the Vulkan backend then runs the coopmat\n"
+             "f32acc pipelines instead of the default f16acc ones, removing the\n"
+             "f16-accumulator rounding error in the encoder. Small-m matmuls (matvec\n"
+             "shaders, e.g. single-token decode) already accumulate in float and are\n"
+             "unaffected. Set before compute()/alloc_static().")
         .def("alloc_static", &Graph::alloc_static)
         .def("compute_static", &Graph::compute_static)
         .def(

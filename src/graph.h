@@ -53,6 +53,15 @@ public:
     void set_input(ggml_tensor* node, const void* data, size_t bytes);
     void mark_output(ggml_tensor* node) { ggml_set_output(node); }
 
+    // Force f32 accumulation for F16-weight compute: every GGML_OP_MUL_MAT node in
+    // the graph gets GGML_PREC_F32 and every GGML_OP_FLASH_ATTN_EXT node gets the
+    // same, so the Vulkan backend picks the coopmat f32acc pipeline instead of the
+    // default f16acc one (F16 weights x F32 activations). Small-m matmuls (matvec
+    // shaders, e.g. single-token decode) already accumulate in float and are
+    // unaffected. Set before compute()/alloc_static().
+    void set_matmul_f32acc(bool on) { matmul_f32acc_ = on; }
+    bool matmul_f32acc() const { return matmul_f32acc_; }
+
     // Static replay path: allocate the graph ONCE (via ggml_gallocr) and then only
     // re-upload inputs + compute. Re-running the scheduler's reset+alloc on every
     // replay made the result depend on the allocation pass instead of the inputs
@@ -86,6 +95,7 @@ public:
 
 private:
     void init(void* meta_buf, size_t meta_bytes, size_t max_nodes);
+    void apply_matmul_prec();
 
     ggml_backend_t backend_ = nullptr;
     ggml_backend_sched_t sched_ = nullptr;
@@ -97,6 +107,7 @@ private:
     std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> inputs_;
     Graph* prev_ = nullptr;
     bool computed_ = false;
+    bool matmul_f32acc_ = false;
 };
 
 }  // namespace vt

@@ -6,7 +6,8 @@ conv module; then a Lightweight Transformer decoder (8 layers, 1024 wide,
 8 q heads / 4 kv heads x 128, QK RMSNorm, RoPE, GQA self-attention + 8-head
 cross-attention over the projected encoder output; tied output head).
 
-Transcription-only port (no word timestamp / boundary heads).
+Word-level timestamps and forced alignment are provided by the CTC word
+timestamp / word boundary heads (`alignment_logits`, `align.py`).
 """
 
 from __future__ import annotations
@@ -364,7 +365,7 @@ class _DecoderStepGraph:
         self.bucket = bucket
         w = model.w
         cross = model._cross
-        g = mt.Graph(model.rt, model.dev)
+        g = model._new_graph()
         g.enter()
         ids = g.input_i32([1], np.zeros(1, np.int32).tobytes())
         pos_in = g.input_i32([1], np.zeros(1, np.int32).tobytes())
@@ -416,16 +417,28 @@ def _masked_group_norm(x, mask2, T, count):
 # =========================================================================
 
 class CohereAsrModel:
-    def __init__(self, runtime, device, weights, verbose=False):
+    def __init__(self, runtime, device, weights, verbose=False, f32acc=False):
         self.rt = runtime
         self.dev = device
         self.w = weights.w
         self.verbose = verbose
+        # Force f32 accumulation in F16-weight matmuls (GGML_PREC_F32 -> Vulkan
+        # coopmat f32acc instead of the default f16acc). F16 weights + f32acc
+        # matches the f32 reference output on real audio (see sharing_docs), at
+        # ~the same speed as f16acc; the single-token decode matvecs already
+        # accumulate in f32, so only encoder / alignment prefill change.
+        self.f32acc = bool(f32acc)
         self._cross = None
         self._cross_feats_key = None
         self._align_hidden = None     # (h_ts, h_wb, Memory) when encoded with alignment=True
         self._dec_cache = {}          # bucket -> _DecoderStepGraph
         self._dec_cache_ref = None    # (CrossKV, KVCache) the cache belongs to
+
+    def _new_graph(self):
+        g = mt.Graph(self.rt, self.dev)
+        if self.f32acc:
+            g.set_matmul_f32acc(True)
+        return g
 
     def encode(self, features: np.ndarray, mel_mask: np.ndarray, trace_layers=None,
                alignment=False):
@@ -459,7 +472,7 @@ class CohereAsrModel:
             h_ts = align_mem.tensor([t_enc, ENC_DIM])
             h_wb = align_mem.tensor([t_enc, ENC_DIM])
 
-        g = mt.Graph(rt, self.dev)
+        g = self._new_graph()
         g.enter()
         x_in = g.input([1, 1, t_mel, n_mel], np.ascontiguousarray(features, dtype=np.float32).tobytes())
         mask_in = {}
@@ -547,7 +560,7 @@ class CohereAsrModel:
         trace = set() if trace_layers is None else set(trace_layers)
         dbg = {}
 
-        g = mt.Graph(rt, self.dev)
+        g = self._new_graph()
         g.enter()
         feats_in = g.input([t_mel, N_MEL], feats.tobytes())
         mask_in = g.input([t_mel], mask.tobytes())
@@ -664,7 +677,7 @@ class CohereAsrModel:
             elif t == "logits":
                 want_logits = True
 
-        g = mt.Graph(rt, self.dev)
+        g = self._new_graph()
         g.enter()
         ids = g.input_i32([1], np.array([token_id], dtype=np.int32).tobytes())
         pos_in = g.input_i32([1], np.array([pos], dtype=np.int32).tobytes())

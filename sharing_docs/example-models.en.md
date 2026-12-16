@@ -87,8 +87,7 @@ Output is **byte-identical** to a llama-server on llama.cpp (ROCm); a 937-token 
 ## Cohere Transcribe 2.0
 
 > - **Details** — **[cohere_asr.en.md](cohere_asr.en.md)**
-> - **Weights** — [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (BF16 safetensors, ~4.3 GB, direct from upstream)
-> - **Upstream** — [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+> - **Weights** — [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (BF16 safetensors, ~4.3 GB, direct from upstream; optional F16 GGUF conversion, 4.04 GB, loads in 2.6 s)
 
 A 2B Conformer encoder-decoder ASR (14 languages, verbatim/clean, 10 ms word timestamps, forced
 alignment), Python-only ([`example/python/cohere_asr_vt/`](../example/python/cohere_asr_vt/)), with a
@@ -96,6 +95,6 @@ PyQt6 GUI (single file / folder batch -> SRT; all audio decoding in memory via l
 temporary files).
 
 Single-stream RX 7900 XTX: 29.5 min Japanese episode with word/sentence timestamps **16.1 s (f32) /
-14.7 s (f16)** (~110–120× real time); 4.8 min Chinese 3.8–4.2 s; 10 s clips 86–110× (f16, 72–88× with
-timestamps). Output matches original transformers (5 FLEURS samples token/text identical); use
-`--dtype f32` for timestamps.
+~15.1 s (f16 + f32 accumulation, default)** (~110–117× real time); 4.8 min Chinese 3.8–4.2 s; 10 s clips
+86–110× (f16, 72–88× with timestamps). Output matches original transformers (all 5 FLEURS samples match
+the official sample outputs); default f16 weights + f32 accumulation gives f32-level timestamp accuracy.

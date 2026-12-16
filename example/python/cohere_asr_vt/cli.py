@@ -26,6 +26,12 @@ def main():
     p.add_argument("--transcript-mode", default="verbatim", choices=["verbatim", "clean"])
     p.add_argument("--dtype", default="f16", choices=["f16", "f32"],
                    help="matrix weight dtype (default f16; f32 for accuracy checks)")
+    p.add_argument("--gguf", default=None,
+                   help="load weights from this GGUF instead of safetensors (default: use "
+                        "model_dir/cohere-transcribe-2.0.f16.gguf when present with --dtype f16)")
+    p.add_argument("--no-f32acc", action="store_true",
+                   help="f16 weights: disable f32 accumulation (use the default f16 accumulator; "
+                        "faster on some GPUs, less accurate)")
     p.add_argument("--max-len", type=int, default=512)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--timestamps", action="store_true",
@@ -59,8 +65,11 @@ def main():
         a.timestamps = True
 
     t0 = time.perf_counter()
-    asr = CohereAsr(a.model, dtype=a.dtype, verbose=True)
-    print(f"load weights:        {(time.perf_counter()-t0)*1e3:8.1f} ms  ({a.dtype}, {len(asr.w)} tensors, {asr.gpu})")
+    asr = CohereAsr(a.model, dtype=a.dtype, verbose=True, gguf=a.gguf,
+                    f32acc=False if a.no_f32acc else None)
+    print(f"load weights:        {(time.perf_counter()-t0)*1e3:8.1f} ms  "
+          f"({asr.dtype}, {os.path.basename(asr.weights_path)}, "
+          f"{'f32acc' if asr.f32acc else 'f16acc'}, {len(asr.w)} tensors, {asr.gpu})")
 
     feats = mask = None
     if a.features_npy:

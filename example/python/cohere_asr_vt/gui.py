@@ -169,8 +169,8 @@ class MainWindow(QMainWindow):
 
         grid.addWidget(QLabel("权重精度:"), 1, 0)
         self.cb_dtype = QComboBox()
-        self.cb_dtype.addItem("f32（推荐：词/句时间戳更准，约 8 GiB 显存）", "f32")
-        self.cb_dtype.addItem("f16（更快，约 4 GiB 显存）", "f16")
+        self.cb_dtype.addItem("f16 权重 + f32 累加（推荐：精度同 f32，约 4 GiB 显存）", "f16")
+        self.cb_dtype.addItem("f32 权重（精度参考，约 8 GiB 显存）", "f32")
         grid.addWidget(self.cb_dtype, 1, 1)
 
         grid.addWidget(QLabel("语言:"), 1, 2)

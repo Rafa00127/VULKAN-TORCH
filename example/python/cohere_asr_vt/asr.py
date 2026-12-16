@@ -1,4 +1,4 @@
-"""Cohere Transcribe 2.0 ASR engine on vulkantorch (transcription-only)."""
+"""Cohere Transcribe 2.0 ASR engine on vulkantorch (transcription + word timestamps)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from cohere_asr_vt import mel as MEL
 from cohere_asr_vt import model as M
 from cohere_asr_vt.align import WordAligner
 from cohere_asr_vt.sentences import sentence_segments
-from cohere_asr_vt.weights import CohereAsrWeights
+from cohere_asr_vt import weights as W
 
 LANGUAGES = (
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko",
@@ -57,14 +57,35 @@ def _reassemble_chunk_texts(texts, separator: str) -> str:
 
 
 class CohereAsr:
-    def __init__(self, model_dir=None, dtype="f16", verbose=False):
+    def __init__(self, model_dir=None, dtype="f16", verbose=False, f32acc=None, gguf=None):
+        # f32acc: f32 accumulation for F16-weight compute (default: on for f16,
+        # moot for f32). With it, f16 weights match the f32 reference output
+        # (word timestamps included) at ~the same speed.
+        # Weights source: an explicit `gguf` path, else <model_dir>/<GGUF_NAME>
+        # (cohere-transcribe-2.0.f16.gguf, from tools/convert/convert_cohere_asr_to_gguf.py)
+        # when dtype == "f16" and it exists, else model.safetensors.
         self.model_dir = os.path.abspath(model_dir or _paths.MODEL_DIR)
         self.rt = mt.Runtime()
         self.gpu = self.rt.gpu()
         mt.set_default_device(self.gpu, runtime=self.rt)
         t0 = time.perf_counter()
-        self.w = CohereAsrWeights(os.path.join(self.model_dir, "model.safetensors"),
-                                  self.gpu, dtype=dtype, verbose=verbose)
+        gguf_path = gguf
+        if gguf_path is None and dtype == "f16":
+            cand = os.path.join(self.model_dir, W.GGUF_NAME)
+            if os.path.exists(cand):
+                gguf_path = cand
+        if gguf_path is not None:
+            self.w = W.CohereAsrWeights.from_gguf(gguf_path, self.gpu, verbose=verbose)
+            self.dtype = "f16"   # types (F16 matrices, F32 norms/alignment) are baked in
+            self.weights_path = gguf_path
+        else:
+            self.w = W.CohereAsrWeights(os.path.join(self.model_dir, "model.safetensors"),
+                                        self.gpu, dtype=dtype, verbose=verbose)
+            self.dtype = dtype
+            self.weights_path = os.path.join(self.model_dir, "model.safetensors")
+        if f32acc is None:
+            f32acc = (self.dtype == "f16")
+        self.f32acc = bool(f32acc)
         load_s = time.perf_counter() - t0
         from tokenizers import Tokenizer
         self.tokenizer = Tokenizer.from_file(os.path.join(self.model_dir, "tokenizer.json"))
@@ -95,9 +116,12 @@ class CohereAsr:
                 word_boundary_min_duration_frames=self.word_boundary_min_duration_frames,
             )
 
-        self.model = M.CohereAsrModel(self.rt, self.gpu, self.w, verbose=verbose)
+        self.model = M.CohereAsrModel(self.rt, self.gpu, self.w, verbose=verbose,
+                                      f32acc=self.f32acc)
         if verbose:
-            print(f"[load] {load_s:.2f}s on {self.gpu} ({dtype})")
+            print(f"[load] {load_s:.2f}s on {self.gpu} ({self.dtype}, "
+                  f"{os.path.basename(self.weights_path)}, "
+                  f"{'f32acc' if self.f32acc else 'f16acc'})")
 
     # ------------------------------------------------------------- prompts
     def prompt_ids(self, language=None, transcript_mode="verbatim"):
