@@ -101,7 +101,7 @@ hf download CohereLabs/cohere-transcribe-2.0 --local-dir D:\ProgrammingStuff\Ten
 
 全集 f32 分阶段：pre 0.9 s / enc 4.8 s / dec 7.2 s / align 2.8 s
 （f16+f32acc：1.0 / 4.5 / 6.3 / 2.9 s；decoder 约 1.2–1.4 ms/token）。48 层 encoder + decoder 之后的
-alignment logits 回传是带时间戳模式里可优化的一块（见 `docs/cohere_asr_optimization_todo.md`，本地笔记）。
+alignment logits 回传是带时间戳模式里可优化的一块
 
 横向对比（2B 单流）：
 
