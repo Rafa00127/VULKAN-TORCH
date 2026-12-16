@@ -19,6 +19,9 @@ GGML_BACKEND_API bool ggml_backend_is_vk(ggml_backend_t backend);
 // im2col one (the fused path only wins where this is 1). Also reachable through
 // ggml_backend_vk_reg()'s get_proc_address, for backends loaded dynamically.
 GGML_BACKEND_API int  ggml_backend_vk_conv_coopmat_available(ggml_backend_t backend);
+// 1 when GGML_OP_CONV_TRANSPOSE_1D accepts the pre-permuted w_perm layout
+// (op_params[3] == 1) on this backend (native polyphase coopmat kernel).
+GGML_BACKEND_API int  ggml_backend_vk_conv_transpose_1d_available(ggml_backend_t backend);
 GGML_BACKEND_API int  ggml_backend_vk_get_device_count(void);
 GGML_BACKEND_API void ggml_backend_vk_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total);

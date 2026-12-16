@@ -25,15 +25,15 @@ def _cadd(y, b, oc):
 # overridable; the backend only reports the fact that the choice depends on (whether the
 # fused kernel got matrix cores on this device, i.e. `Device.conv_coopmat()`).
 #
-# With matrix cores live the fused kernel beats the tiled one for every OC <= 256 measured
-# (ratio 0.27-0.98) and loses past 512 (1.06-1.13): coopmat only reaches the 64x32 tile,
-# and once OC is big enough to select the 128x128 tile the tiled path's mul_mat GEMM is
-# the faster kernel. Kernel size and spatial do NOT predict the crossover.
-# Measured with `tools/bench_ops_compare.py --pair`; det -13%, rec -3%.
+# With matrix cores live (cm1 subgroup coopmat, e.g. RX 7900 XTX) the fused kernel now
+# beats the tiled path at every measured OC up to 896, for 1x1 and 3x3 alike (e.g.
+# IC=512 OC=768 3x3: 5.4 ms fused vs 14.9 ms tiled; 1x1 OC=896: 3.7 vs 11.5 ms).
+# It also avoids the im2col allocation and extra capture nodes, so with coopmat the
+# fused path is the default regardless of OC. Measured on bench_ops.
 #
 # Without matrix cores the fused kernel is scalar FMA and loses nearly everywhere, so fall
 # back to the older rule below -- that one was tuned pre-coopmat and is still right there.
-_FUSED_MAX_OC = 256
+_FUSED_MAX_OC = 256  # legacy knob for VT_CONV_PATH=oc only
 _FUSED_MIN_SPATIAL = 40000
 
 # Force one path everywhere, for A/B of the fused kernel itself ("router" is the shipped
@@ -55,7 +55,7 @@ def conv2d_router(x, w, b=None, sh=1, sw=1, p=1, d=1, pw=None, n_tiles=0):
     elif _CONV_PATH == "oc":
         fused = w.shape[0] <= _FUSED_MAX_OC   # the rule above, ignoring the capability
     else:
-        fused = (mt.conv_coopmat_available() and w.shape[0] <= _FUSED_MAX_OC) or (
+        fused = mt.conv_coopmat_available() or (
             (kh, kw) != (3, 3) and
             (x.shape[1] + 2 * p - (kh - 1) * d) * (x.shape[2] + 2 * pw - (kw - 1) * d)
             >= _FUSED_MIN_SPATIAL)

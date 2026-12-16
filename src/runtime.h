@@ -53,6 +53,10 @@ public:
     // route on it. Backend-generic: an unknown backend (or a CPU device) answers
     // false, and the fused path must then be treated as the scalar-FMA fallback.
     bool conv_coopmat() const;
+    // True where the backend natively implements ConvTranspose1d with the
+    // pre-permuted w_perm layout (Vulkan cm1 polyphase kernel). False on CPU/HIP
+    // or without the matrix-core path; callers then use mul_mat + col2im_1d.
+    bool conv_transpose_1d_native() const;
 
 private:
     ggml_backend_t backend_ = nullptr;

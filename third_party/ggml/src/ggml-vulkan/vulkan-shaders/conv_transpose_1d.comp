@@ -1,0 +1,216 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+#include "types.glsl"
+
+// Fused ConvTranspose1d (w_perm layout).
+//
+//   src0 w_perm: PT [K*OC, IC]  -> ggml ne=[IC, K*OC], element (oc,k,ic) at
+//                ((oc*K + k)*IC + ic)
+//   src1 x:      PT [T, Cin]    -> ggml ne=[Cin, T],   element (t,ic) at t*IC+ic
+//   dst:         PT [OC, T_out] -> ggml ne=[T_out, OC], T_out=(T-1)*stride+K
+//
+// Polyphase decomposition: for output phase r = t_out % stride,
+//   y[oc, q*stride + r] = sum_m sum_ic W[oc, r+m*stride, ic] * x[q-m, ic]
+// Each phase is an ordinary stride-1 correlation with nk(r) taps; phases are
+// dispatched along grid.x so adjacent workgroups (same q/oc tile, consecutive
+// phases) write interleaved columns of the same output cache lines and share
+// the same input tile in L2.
+
+layout(binding = 0) readonly buffer A { A_TYPE knl_data[]; };
+layout(binding = 1) readonly buffer B { B_TYPE src_data[]; };
+layout(binding = 2) writeonly buffer D { D_TYPE dst_data[]; };
+
+layout(push_constant) uniform parameter {
+    uint32_t OC;
+    uint32_t IC;
+    uint32_t K;
+    uint32_t T;
+    uint32_t T_out;
+    uint32_t stride;
+} p;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint BS_OC = 128; // output channels per block
+layout(constant_id = 2) const uint BS_Q  = 128; // q positions per block
+layout(constant_id = 3) const uint BS_IC = 32;  // input channels per K-block
+layout(constant_id = 4) const uint WM    = 64;  // subgroup tile (OC)
+layout(constant_id = 5) const uint WN    = 64;  // subgroup tile (Q)
+layout(constant_id = 6) const uint NUM_SUBGROUPS = 4;
+layout(constant_id = 7) const uint SHMEM_PAD = 8;
+
+const uint TM = 16;
+const uint TN = 16;
+const uint TK = 16;
+const uint cms_per_row = WM / TM;
+const uint cms_per_col = WN / TN;
+const uint warps_M     = BS_OC / WM;
+const uint warps_N     = BS_Q / WN;
+
+uint32_t tid = gl_LocalInvocationID.x;
+const uint32_t WG_SIZE = gl_WorkGroupSize.x;
+
+const uint32_t K_STRIDE = (BS_IC + SHMEM_PAD) / 2; // f16vec2 units
+
+shared f16vec2 Ash[BS_OC * K_STRIDE]; // [OC][IC]
+shared f16vec2 Bsh[BS_Q  * K_STRIDE]; // [Q][IC] (N-major, loaded ColumnMajor)
+shared float   Cst[TM * TN * NUM_SUBGROUPS];
+
+f16vec2 pack2(float a, float b) {
+    return f16vec2(float16_t(a), float16_t(b));
+}
+
+void main() {
+    const uint phase  = gl_WorkGroupID.x;
+    const uint q0     = gl_WorkGroupID.y * BS_Q;
+    const uint oc0    = gl_WorkGroupID.z * BS_OC;
+
+    if (phase >= p.stride) {
+        return;
+    }
+
+    // Number of output positions t = q*stride + phase < T_out for this phase.
+    uint q_count = 0;
+    if (phase < p.T_out) {
+        q_count = (p.T_out - 1 - phase) / p.stride + 1;
+    }
+    if (q0 >= q_count) {
+        return;
+    }
+
+    // Kernel taps k == phase (mod stride), k < K.
+    uint nk = 0;
+    if (phase < p.K) {
+        nk = (p.K - 1 - phase) / p.stride + 1;
+    }
+
+    const uint warp_r = gl_SubgroupID / warps_N;
+    const uint warp_c = gl_SubgroupID % warps_N;
+
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
+    [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
+        sums[i] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    // Load mapping: 4 IC columns per thread (2 packed f16vec2).
+    const uint groups   = BS_IC / 4;
+    const uint col_grp  = tid % groups;
+    const uint row_lane = tid / groups;
+    const uint row_step = WG_SIZE / groups;
+    const uint ic_off   = col_grp * 4;
+    const uint pair_off = col_grp * 2;
+
+    const uint num_icb = (p.IC + BS_IC - 1) / BS_IC;
+
+    [[dont_unroll]] for (uint m = 0; m < nk; m++) {
+        const uint k_tap = phase + m * p.stride;
+        [[dont_unroll]] for (uint icb = 0; icb < num_icb; icb++) {
+            const uint ic0 = icb * BS_IC;
+
+            // ---- A: w_perm[oc*K + k_tap, ic] ----
+            const bool ic_full = (ic0 + BS_IC <= p.IC);
+            [[dont_unroll]] for (uint r = row_lane; r < BS_OC; r += row_step) {
+                const uint oc = oc0 + r;
+                float v[4] = { 0.0, 0.0, 0.0, 0.0 };
+                if (oc < p.OC) {
+                    if (ic_full) {
+                        const uint base = (oc * p.K + k_tap) * p.IC + ic0 + ic_off;
+                        v[0] = float(knl_data[base + 0]);
+                        v[1] = float(knl_data[base + 1]);
+                        v[2] = float(knl_data[base + 2]);
+                        v[3] = float(knl_data[base + 3]);
+                    } else {
+                        const uint base = (oc * p.K + k_tap) * p.IC + ic0 + ic_off;
+                        [[unroll]] for (uint j = 0; j < 4; j++) {
+                            if (ic0 + ic_off + j < p.IC) {
+                                v[j] = float(knl_data[base + j]);
+                            }
+                        }
+                    }
+                }
+                const uint sp = r * K_STRIDE + pair_off;
+                Ash[sp]     = pack2(v[0], v[1]);
+                Ash[sp + 1] = pack2(v[2], v[3]);
+            }
+
+            // ---- B: x[q - m, ic] (row-major [Q][IC]) ----
+            [[dont_unroll]] for (uint ql = row_lane; ql < BS_Q; ql += row_step) {
+                const uint q_out = q0 + ql;
+                const int  t_in  = int(q_out) - int(m);
+                float v[4] = { 0.0, 0.0, 0.0, 0.0 };
+                if (t_in >= 0 && t_in < int(p.T)) {
+                    if (ic_full) {
+                        const uint base = uint(t_in) * p.IC + ic0 + ic_off;
+                        v[0] = float(src_data[base + 0]);
+                        v[1] = float(src_data[base + 1]);
+                        v[2] = float(src_data[base + 2]);
+                        v[3] = float(src_data[base + 3]);
+                    } else {
+                        const uint base = uint(t_in) * p.IC + ic0 + ic_off;
+                        [[unroll]] for (uint j = 0; j < 4; j++) {
+                            if (ic0 + ic_off + j < p.IC) {
+                                v[j] = float(src_data[base + j]);
+                            }
+                        }
+                    }
+                }
+                const uint sp = ql * K_STRIDE + pair_off;
+                Bsh[sp]     = pack2(v[0], v[1]);
+                Bsh[sp + 1] = pack2(v[2], v[3]);
+            }
+
+            barrier();
+
+            [[unroll]] for (uint ks = 0; ks < BS_IC / TK; ks++) {
+                coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    const uint a_off = (warp_r * WM + cm_row * TM) * K_STRIDE + ks * (TK / 2);
+                    coopMatLoad(cache_a[cm_row], Ash, a_off, K_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+                    const uint b_off = (warp_c * WN + cm_col * TN) * K_STRIDE + ks * (TK / 2);
+                    coopMatLoad(cache_b, Bsh, b_off, K_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                        sums[cm_col * cms_per_row + cm_row] =
+                            coopMatMulAdd(cache_a[cm_row], cache_b, sums[cm_col * cms_per_row + cm_row]);
+                    }
+                }
+            }
+
+            barrier();
+        }
+    }
+
+    // ---- store: scatter to dst[oc, q*stride + phase] ----
+    const uint sg_id   = gl_SubgroupID;
+    const uint sg_lane = gl_SubgroupInvocationID;
+    const uint sg_size = WG_SIZE / NUM_SUBGROUPS;
+    const uint stage   = sg_id * (TM * TN);
+    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            coopMatStore(sums[cm_col * cms_per_row + cm_row], Cst, stage, TM,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            [[unroll]] for (uint i = 0; i < (TM * TN) / (WG_SIZE / NUM_SUBGROUPS); i++) {
+                const uint idx = sg_lane + i * sg_size;
+                const uint col = idx % TN;
+                const uint row = idx / TN;
+                const uint oc  = oc0 + warp_r * WM + cm_row * TM + row;
+                const uint q   = q0 + warp_c * WN + cm_col * TN + col;
+                if (oc < p.OC && q < q_count) {
+                    const uint t = q * p.stride + phase;
+                    dst_data[oc * p.T_out + t] = D_TYPE(Cst[stage + col * TM + row]);
+                }
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+}

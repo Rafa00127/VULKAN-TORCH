@@ -91,9 +91,12 @@ layout(constant_id = 14) const uint KH             = 1;
 // BS_CRS%TK == 0, and WG_SIZE == (BS_K/WM) * (BS_NPQ/WN) * subgroup_size.
 layout(constant_id = 15) const uint WM = 32;
 layout(constant_id = 16) const uint WN = 32;
+layout(constant_id = 17) const uint NUM_SUBGROUPS = 4;
 const uint TM = 16;
 const uint TN = 16;
 const uint TK = 16;
+const uint A_V = 8;  // CRS columns per thread (A tile load)
+const uint B_V = 8;  // NPQ columns per thread (B tile load)
 const uint cms_per_row = WM / TM;
 const uint cms_per_col = WN / TN;
 const uint warps_M     = BS_K / WM;
@@ -122,26 +125,30 @@ uint32_t NB_CRS = splitWork(CRS, BS_CRS);
 #define SHMEM_TYPE float
 #endif
 
+#ifdef COOPMAT
+// cm1 stores shared tiles as f16 pairs so each load step writes one 32-bit
+// f16vec2. Strides are in f16vec2 units, matching mul_mm.comp's coopMatLoad ABI.
+const uint32_t Ash_stride2 = (BS_CRS + SHMEM_PAD) / 2;
+const uint32_t Bsh_stride  = BS_NPQ + SHMEM_PAD;
+shared f16vec2 Ash[BS_K * Ash_stride2];    // K x CRS (packed pairs)
+shared float16_t Bsh[BS_CRS * Bsh_stride]; // CRS x NPQ (scalar; coalesced load mapping)
+// Per-subgroup staging for one 16x16 fp32 fragment at a time. The fragment
+// layout is decoupled from dst's: NPQ is contiguous only within an OH row, so a
+// fragment can straddle a row break and cannot be stored straight to global.
+shared float Cst[TM * TN * NUM_SUBGROUPS];
+// Double-buffered (cin, kh, kw) decomposition of the current block tile's CRS
+// rows, filled by BS_CRS threads once per block tile. Removes the per-element
+// integer divisions from the hot load loops.
+shared uvec4 crs_tab[2 * BS_CRS];
+#else
 const uint32_t Ash_stride = BS_CRS + SHMEM_PAD;
 const uint32_t Bsh_stride = BS_NPQ + SHMEM_PAD;
-
-const uint32_t Ash_numel = BS_K * BS_CRS;
-const uint32_t Bsh_numel = BS_CRS * BS_NPQ;
 
 const uint32_t Ash_len = BS_K * Ash_stride;
 const uint32_t Bsh_len = BS_CRS * Bsh_stride;
 
 shared SHMEM_TYPE Ash[Ash_len];  // K x CRS
 shared SHMEM_TYPE Bsh[Bsh_len];  // CRS x NPQ
-
-#ifdef COOPMAT
-// The accumulator is fp32 (see main()), and a cooperative matrix can only be
-// written back through memory, so stage it here in fp32. Staging also decouples
-// the fragment layout from dst's: NPQ is contiguous only within an OH row, so a
-// fragment can straddle a row break and cannot be stored straight to global.
-const uint32_t Csh_stride = BS_NPQ;
-const uint32_t Csh_len    = BS_K * Csh_stride;
-shared float Csh[Csh_len];  // K x NPQ
 #endif
 
 // Threadtile sizes
@@ -182,6 +189,27 @@ uint fastdiv(uint n, uint mp, uint L) {
     return (msbs + n) >> L;
 }
 
+#ifdef COOPMAT
+void fill_crs_table(uint32_t block, uint32_t slot) {
+    if (tid < BS_CRS) {
+        uint32_t crs_idx = block * BS_CRS + tid;
+        uint32_t cin = crs_idx / (KW * KH);
+        uint32_t rem = crs_idx - cin * (KW * KH);
+        uint32_t kh = rem / KW;
+        uint32_t kw = rem - kh * KW;
+        crs_tab[slot * BS_CRS + tid] = uvec4(cin, kh, kw, 0);
+    }
+}
+
+f16vec2 pack2a(A_TYPE a, A_TYPE b) {
+    return f16vec2(float16_t(a), float16_t(b));
+}
+
+f16vec2 pack2b(B_TYPE a, B_TYPE b) {
+    return f16vec2(float16_t(a), float16_t(b));
+}
+#endif
+
 #ifdef COOPMAT2
 #define ACC_TYPE float16_t
 
@@ -219,6 +247,69 @@ void main() {
     }
     const uint warp_r = gl_SubgroupID / warps_N;
     const uint warp_c = gl_SubgroupID % warps_N;
+
+    const uint32_t ohw = p.OH * p.OW;
+
+
+    // A tile: A_V CRS columns per thread, rows strided across the workgroup.
+    const uint32_t a_groups   = BS_CRS / A_V;
+    const uint32_t a_col_grp  = tid % a_groups;
+    const uint32_t a_col_base = a_col_grp * A_V;
+    const uint32_t a_row_lane = tid / a_groups;
+    const uint32_t a_row_step = WG_SIZE / a_groups;
+
+    // B tile: B_V NPQ columns per thread, CRS rows strided across the workgroup.
+    const uint32_t b_groups   = BS_NPQ / B_V;
+    const uint32_t b_col_grp  = tid % b_groups;
+    const uint32_t b_row_lane = tid / b_groups;
+    const uint32_t b_row_step = WG_SIZE / b_groups;
+
+#ifdef TRANSPOSE
+    uint b_n[B_V]; uint b_oh[B_V]; uint b_ow[B_V]; bool b_ok[B_V];
+    [[unroll]] for (uint j = 0; j < B_V; j++) {
+        uint q   = B_idx_NPQ * BS_NPQ + b_col_grp + j * b_groups;
+        uint qn  = fastdiv(q, p.OWOHmp, p.OWOHL);
+        uint rem = q - qn * ohw;
+        uint qoh = fastdiv(rem, p.OWmp, p.OWL);
+        b_n[j]  = qn;
+        b_oh[j] = qoh;
+        b_ow[j] = rem - qoh * p.OW;
+        b_ok[j] = (q < NPQ);
+    }
+#else
+    uint b_sb[B_V]; uint b_h0[B_V]; uint b_w0[B_V]; bool b_ok[B_V];
+    [[unroll]] for (uint j = 0; j < B_V; j++) {
+        uint q   = B_idx_NPQ * BS_NPQ + b_col_grp + j * b_groups;
+        uint qn  = fastdiv(q, p.OWOHmp, p.OWOHL);
+        uint rem = q - qn * ohw;
+        uint qoh = fastdiv(rem, p.OWmp, p.OWL);
+        uint qow = rem - qoh * p.OW;
+        uint h0  = qoh * s1 - p1;
+        uint w0  = qow * s0 - p0;
+        b_sb[j]  = qn * p.nb13 + h0 * p.nb11 + w0;
+        b_h0[j]  = h0;
+        b_w0[j]  = w0;
+        b_ok[j]  = (q < NPQ);
+    }
+    // Are this thread's B_V columns inside one output row (common case)?
+    const uint qf  = B_idx_NPQ * BS_NPQ + b_col_grp;
+    const uint ql  = qf + (B_V - 1) * b_groups;
+    const uint qfn = fastdiv(qf, p.OWOHmp, p.OWOHL);
+    const uint qfh = fastdiv(qf - qfn * ohw, p.OWmp, p.OWL);
+    const uint qln = fastdiv(ql, p.OWOHmp, p.OWOHL);
+    const uint qlh = fastdiv(ql - qln * ohw, p.OWmp, p.OWL);
+    const bool b_same_row = (qfn == qln) && (qfh == qlh);
+    const bool b_all_ok   = (ql < NPQ);
+    const bool b_dense    = (p.nb11 == p.W) && (p.nb12 == p.W * p.H) && (p.nb13 == p.W * p.H * p.Cin);
+#endif
+
+    const bool k_full   = ((B_idx_K + 1) * BS_K <= K);
+    bool a_dense = false;
+#ifndef TRANSPOSE
+    a_dense = (p.nb01 == KW) && (p.nb02 == KW * KH) && (p.nb03 == CRS);
+#endif
+    fill_crs_table(0, 0);
+    barrier();
 #else
     float regC[TS_K][TS_NPQ];
     for (uint32_t T_ly = 0; T_ly < TS_K; T_ly++) {
@@ -229,6 +320,98 @@ void main() {
 #endif
     /* Advance block in CRS dim */
     [[dont_unroll]] for (uint32_t B_idx_CRS = 0; B_idx_CRS < NB_CRS; B_idx_CRS++) {
+#ifdef COOPMAT
+        const uint32_t tab_cur = B_idx_CRS & 1u;
+        const bool crs_full = ((B_idx_CRS + 1) * BS_CRS <= CRS);
+        /* Load kernel to A_block: (BS_K x BS_CRS) */
+        if (a_dense && crs_full && k_full) {
+            const uint32_t crs0 = B_idx_CRS * BS_CRS + a_col_base;
+            for (uint32_t r = a_row_lane; r < BS_K; r += a_row_step) {
+                uint32_t K_idx = B_idx_K * BS_K + r;
+                uint32_t ki    = K_idx * CRS + crs0;
+                A_TYPE v[A_V];
+                [[unroll]] for (uint j = 0; j < A_V; j++) v[j] = knl_data[ki + j];
+                uint32_t sp = r * Ash_stride2 + a_col_grp * (A_V / 2);
+                [[unroll]] for (uint pp = 0; pp < A_V / 2; pp++) Ash[sp + pp] = pack2a(v[2 * pp], v[2 * pp + 1]);
+            }
+        } else {
+            uint32_t aoff[A_V];
+            bool     aok[A_V];
+            [[unroll]] for (uint j = 0; j < A_V; j++) {
+                uvec4 dec = crs_tab[tab_cur * BS_CRS + a_col_base + j];
+                uint32_t cin = dec.x, kh = dec.y, kw = dec.z;
+                aok[j] = (cin < p.Cin);
+#ifdef TRANSPOSE
+                aoff[j] = kw + kh * p.nb01 + cin * p.nb03;
+#else
+                aoff[j] = kw + kh * p.nb01 + cin * p.nb02;
+#endif
+            }
+            for (uint32_t r = a_row_lane; r < BS_K; r += a_row_step) {
+                uint32_t K_idx = B_idx_K * BS_K + r;
+                bool kok = (K_idx < K);
+                A_TYPE v[A_V];
+                [[unroll]] for (uint j = 0; j < A_V; j++) {
+#ifdef TRANSPOSE
+                    uint32_t idx = min(aoff[j] + K_idx * p.nb02, K * CRS - 1);
+#else
+                    uint32_t idx = min(aoff[j] + K_idx * p.nb03, K * CRS - 1);
+#endif
+                    A_TYPE val = knl_data[idx];
+                    if (!aok[j] || !kok) val = A_TYPE(0.0);
+                    v[j] = val;
+                }
+                uint32_t sp = r * Ash_stride2 + a_col_grp * (A_V / 2);
+                [[unroll]] for (uint pp = 0; pp < A_V / 2; pp++) Ash[sp + pp] = pack2a(v[2 * pp], v[2 * pp + 1]);
+            }
+        }
+        /* Load input to B_block: (BS_CRS x BS_NPQ) */
+        {
+            const uint32_t src_lim = p.Cin * p.N * p.W * p.H - 1;
+            for (uint32_t r = b_row_lane; r < BS_CRS; r += b_row_step) {
+                uvec4 dec = crs_tab[tab_cur * BS_CRS + r];
+                uint32_t cin = dec.x, kh = dec.y, kw = dec.z;
+                bool cok = (cin < p.Cin);
+                B_TYPE v[B_V];
+#ifndef TRANSPOSE
+                uint32_t roff = cin * p.nb12 + kh * d1 * p.nb11 + kw * d0;
+                bool row_fast = false;
+                if (b_dense && b_same_row && b_all_ok && cok) {
+                    const uint32_t H_idx   = b_h0[0] + kh * d1;
+                    const uint32_t W_first = b_w0[0] + kw * d0;
+                    const uint32_t W_last  = b_w0[B_V - 1] + kw * d0;
+                    row_fast = (H_idx < p.H) && (max(W_first, W_last) < p.W);
+                }
+                if (row_fast) {
+                    [[unroll]] for (uint j = 0; j < B_V; j++) v[j] = src_data[b_sb[j] + roff];
+                } else {
+                    [[unroll]] for (uint j = 0; j < B_V; j++) {
+                        uint32_t H_idx = b_h0[j] + kh * d1;
+                        uint32_t W_idx = b_w0[j] + kw * d0;
+                        uint32_t src_idx = min(max(b_sb[j] + roff, 0), src_lim);
+                        B_TYPE val = src_data[src_idx];
+                        if (!cok || !b_ok[j] || H_idx >= p.H || W_idx >= p.W) val = B_TYPE(0.0);
+                        v[j] = val;
+                    }
+                }
+#else
+                [[unroll]] for (uint j = 0; j < B_V; j++) {
+                    uint32_t H_x   = b_oh[j] - kh * d1 + p1;
+                    uint32_t W_x   = b_ow[j] - kw * d0 + p0;
+                    uint32_t H_idx = H_x / s1;
+                    uint32_t W_idx = W_x / s0;
+                    uint32_t src_idx = min(max(W_idx + H_idx * p.nb11 + cin * p.nb12 + b_n[j] * p.nb13, 0), src_lim);
+                    B_TYPE val = src_data[src_idx];
+                    if (!cok || !b_ok[j] || H_idx >= p.H || W_idx >= p.W ||
+                        (H_x - H_idx * s1 != 0) || (W_x - W_idx * s0 != 0)) val = B_TYPE(0.0);
+                    v[j] = val;
+                }
+#endif
+                uint32_t sp = r * Bsh_stride + b_col_grp;
+                [[unroll]] for (uint j = 0; j < B_V; j++) Bsh[sp + j * b_groups] = float16_t(v[j]);
+            }
+        }
+#else
         uint32_t CRS_idx_a;
         uint32_t Cin_idx_a;
         uint32_t KH_idx_a;
@@ -338,6 +521,7 @@ void main() {
             }
             Bsh[B_ly * Bsh_stride + B_lx] = SHMEM_TYPE(val);
         }
+#endif // COOPMAT
         barrier();
 #ifdef COOPMAT2
         coopmat<float16_t, gl_ScopeWorkgroup, BS_K, BS_CRS, gl_MatrixUseA> matA;
@@ -351,12 +535,12 @@ void main() {
         [[unroll]] for (uint k_step = 0; k_step < BS_CRS / TK; k_step++) {
             coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
-                const uint a_off = (warp_r * WM + cm_row * TM) * Ash_stride + k_step * TK;
-                coopMatLoad(cache_a[cm_row], Ash, a_off, Ash_stride, gl_CooperativeMatrixLayoutRowMajor);
+                const uint a_off = (warp_r * WM + cm_row * TM) * Ash_stride2 + k_step * (TK / 2);
+                coopMatLoad(cache_a[cm_row], Ash, a_off, Ash_stride2, gl_CooperativeMatrixLayoutRowMajor);
             }
             [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
                 coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
-                const uint b_off = k_step * TK * Bsh_stride + warp_c * WN + cm_col * TN;
+                const uint b_off = (k_step * TK) * Bsh_stride + warp_c * WN + cm_col * TN;
                 coopMatLoad(cache_b, Bsh, b_off, Bsh_stride, gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a[cm_row], cache_b, sums[cm_col * cms_per_row + cm_row]);
@@ -382,36 +566,45 @@ void main() {
             }
         }
 #endif
+#ifdef COOPMAT
+        if (B_idx_CRS + 1 < NB_CRS) {
+            fill_crs_table(B_idx_CRS + 1, tab_cur ^ 1u);
+        }
+#endif
         barrier();
     }
     /* Save C* */
 #ifdef COOPMAT2
     coopMatPerElementNV(matC, matC, perElemOpStore);
 #elif defined(COOPMAT)
-    // cm1: each subgroup drops its fragment grid into its Csh slot, then the
-    // whole workgroup writes Csh out NPQ-contiguously
-    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
-        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-            const uint csh_off = (warp_r * WM + cm_row * TM) * Csh_stride + warp_c * WN + cm_col * TN;
-            coopMatStore(sums[cm_col * cms_per_row + cm_row], Csh, csh_off, Csh_stride, gl_CooperativeMatrixLayoutRowMajor);
-        }
-    }
-    barrier();
+    // cm1: each subgroup stores one fragment at a time through its own small
+    // fp32 staging slot, then the subgroup's lanes scatter it to global. No
+    // workgroup-wide Csh, so large block tiles fit in shared memory.
     {
-        const uint32_t store_rows_per_iter = WG_SIZE / BS_NPQ;
-        const uint32_t store_iters         = BS_K / store_rows_per_iter;
-        const uint32_t k_thread_offset     = tid / BS_NPQ;
-        const uint32_t npq_thread          = tid % BS_NPQ;
-        [[unroll]] for (uint32_t i = 0; i < store_iters; i++) {
-            uint32_t k_local = i * store_rows_per_iter + k_thread_offset;
-            uint32_t K_idx   = B_idx_K * BS_K + k_local;
-            uint32_t NPQ_idx = B_idx_NPQ * BS_NPQ + npq_thread;
-            uint32_t N_idx   = fastdiv(NPQ_idx, p.OWOHmp, p.OWOHL); // divide by p.OH * p.OW;
-            uint32_t OH_idx  = fastdiv(NPQ_idx - N_idx * p.OH * p.OW, p.OWmp, p.OWL); // divide by p.OW;
-            uint32_t OW_idx  = NPQ_idx - N_idx * p.OH * p.OW - OH_idx * p.OW;
-            uint32_t dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
-            if (K_idx < K && NPQ_idx < NPQ) {
-                dst_data[dst_idx] = D_TYPE(Csh[k_local * Csh_stride + npq_thread]);
+        const uint sg_id    = gl_SubgroupID;
+        const uint sg_lane  = gl_SubgroupInvocationID;
+        const uint sg_size  = WG_SIZE / NUM_SUBGROUPS;
+        const uint stage    = sg_id * (TM * TN);
+        const uint ohw      = p.OH * p.OW;
+        [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+            [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                coopMatStore(sums[cm_col * cms_per_row + cm_row], Cst, stage, TM, gl_CooperativeMatrixLayoutColumnMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                [[unroll]] for (uint i = 0; i < (TM * TN) / (WG_SIZE / NUM_SUBGROUPS); i++) {
+                    const uint idx = sg_lane + i * sg_size;
+                    const uint col = idx % TN;
+                    const uint row = idx / TN;
+                    const uint K_idx   = B_idx_K * BS_K + warp_r * WM + cm_row * TM + row;
+                    const uint NPQ_idx = B_idx_NPQ * BS_NPQ + warp_c * WN + cm_col * TN + col;
+                    const uint N_idx  = fastdiv(NPQ_idx, p.OWOHmp, p.OWOHL);
+                    const uint OH_idx = fastdiv(NPQ_idx - N_idx * ohw, p.OWmp, p.OWL);
+                    const uint OW_idx = NPQ_idx - N_idx * ohw - OH_idx * p.OW;
+                    const uint dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
+                    if (K_idx < K && NPQ_idx < NPQ) {
+                        dst_data[dst_idx] = D_TYPE(Cst[stage + col * TM + row]);
+                    }
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             }
         }
     }

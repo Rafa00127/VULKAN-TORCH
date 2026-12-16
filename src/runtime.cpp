@@ -103,4 +103,18 @@ bool Device::conv_coopmat() const {
     return fn != nullptr && fn(backend_) != 0;
 }
 
+bool Device::conv_transpose_1d_native() const {
+    if (backend_ == nullptr) return false;
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend_);
+    if (dev == nullptr) return false;
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) return false;
+
+    typedef int (*fn_t)(ggml_backend_t);
+    fn_t fn = reinterpret_cast<fn_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_conv_transpose_1d_available"));
+    return fn != nullptr && fn(backend_) != 0;
+}
+
 }  // namespace vt

@@ -503,8 +503,13 @@ Tensor conv_transpose_1d(const Tensor& x, const Tensor& w_perm, int stride, int 
     Graph& g = cur();
     ggml_context* ctx = g.ctx();
     // x: PT [T, Cin] (ne [Cin, T]); w_perm: PT [K*OC, IC] (ne [IC, K*OC]).
-    // mul_mat contracts IC -> col [K*OC, T]; col2im gathers -> [T_raw, OC] (ne)
-    // i.e. PT [OC, T_raw].
+    // Native fused polyphase kernel when available (Vulkan cm1); otherwise the
+    // historical mul_mat + col2im_1d composition.
+    if (g.device().conv_transpose_1d_native()) {
+        ggml_tensor* y = ggml_conv_transpose_1d_wperm(ctx, w_perm.raw(), x.raw(), stride, oc);
+        g.add(y);
+        return Tensor(y, &g);
+    }
     ggml_tensor* col = ggml_mul_mat(ctx, w_perm.raw(), x.raw());
     ggml_tensor* y = ggml_col2im_1d(ctx, col, stride, oc, 0);
     g.add(y);

@@ -971,6 +971,12 @@ void process_shaders() {
     string_to_spv("timestep_embedding_f32", "timestep_embedding.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 
     string_to_spv("col2im_1d_f32", "col2im_1d.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+    // coopmat=true here is important: it disables glslc -O (spirv-opt breaks
+    // cooperative-matrix shaders, same workaround as mul_mm/conv2d_mm) and adds
+    // the _cm1 symbol suffix.
+    string_to_spv("conv_transpose_1d_f32", "conv_transpose_1d.comp",
+                  {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
+                  true, true, false);
 
     string_to_spv("im2col_rafa_f32", "im2col_rafa.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("im2col_rafa_f32_f16", "im2col_rafa.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});

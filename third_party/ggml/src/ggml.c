@@ -4673,12 +4673,41 @@ GGML_API struct ggml_tensor * ggml_conv_transpose_1d(
     };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
-    int32_t params[] = { s0, p0, d0 };
+    int32_t params[] = { s0, p0, d0, 0 };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_CONV_TRANSPOSE_1D;
     result->src[0] = a;
     result->src[1] = b;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_conv_transpose_1d_wperm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w_perm,
+        struct ggml_tensor  * x,
+        int                   s0,
+        int                   oc) {
+    GGML_ASSERT(ggml_is_matrix(w_perm));
+    GGML_ASSERT(ggml_is_matrix(x));
+    GGML_ASSERT(x->ne[0] == w_perm->ne[0]);          // Cin == IC
+    GGML_ASSERT(oc > 0 && w_perm->ne[1] % oc == 0);
+    GGML_ASSERT(s0 > 0);
+
+    const int64_t K = w_perm->ne[1] / oc;
+    const int64_t T = x->ne[1];
+    const int64_t T_out = ggml_calc_conv_transpose_1d_output_size(T, K, s0, 0 /*p0*/, 1 /*d0*/);
+
+    const int64_t ne[4] = { T_out, oc, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    int32_t params[] = { s0, 0, 1, 1 /*w_perm layout marker*/ };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_CONV_TRANSPOSE_1D;
+    result->src[0] = w_perm;
+    result->src[1] = x;
 
     return result;
 }

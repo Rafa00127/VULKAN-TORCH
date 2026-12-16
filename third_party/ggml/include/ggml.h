@@ -2070,6 +2070,18 @@ extern "C" {
             int                   p0,  // padding
             int                   d0); // dilation
 
+    // ConvTranspose1d with the pre-permuted w_perm layout used by the
+    // vulkan-torch Higgs/DAC path: w_perm ne=[IC, K*OC] (PT [K*OC, IC]),
+    // x ne=[Cin, T] (PT [T, Cin]) -> dst ne=[T_out, OC] (PT [OC, T_out]).
+    // Same GGML_OP_CONV_TRANSPOSE_1D enum; distinguished by op_params[3] == 1.
+    // Backends that do not implement this layout report unsupported.
+    GGML_API struct ggml_tensor * ggml_conv_transpose_1d_wperm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w_perm,   // [IC, K*OC]
+            struct ggml_tensor  * x,        // [Cin, T]
+            int                   s0,       // stride
+            int                   oc);      // output channels
+
     // col2im_1d: gather columns → 1D signal (ConvTranspose1d decomp).
     //   col: [K*OC, T_in]  F32/F16/BF16 — GEMM output (mul_mat of pre-permuted weight)
     //   Output: [T_out, OC] F32  where T_out = (T_in-1)*s0 + K - p0

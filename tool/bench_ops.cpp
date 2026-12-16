@@ -225,6 +225,137 @@ struct case_col2im_1d : bench_case {
     }
 };
 
+struct case_conv_transpose_1d : bench_case {
+    int64_t T, IC, OC, K, s;
+    case_conv_transpose_1d(int64_t T, int64_t IC, int64_t OC, int64_t K, int64_t s)
+        : T(T), IC(IC), OC(OC), K(K), s(s) {}
+    const char * op() const override { return "conv_transpose_1d"; }
+    std::string vars() const override {
+        char b[128];
+        snprintf(b, sizeof(b), "T=%lld IC=%lld OC=%lld K=%lld s=%lld",
+                 (long long) T, (long long) IC, (long long) OC, (long long) K, (long long) s);
+        return b;
+    }
+    uint64_t flops(ggml_tensor * out) const override {
+        (void) out;
+        return 2ull * (uint64_t) T * (uint64_t) IC * (uint64_t) OC * (uint64_t) K;
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // w_perm is the GGUF ConvTranspose1d weight already permuted to [IC, K*OC]
+        // (ggml ne-space: oc*K + k is the outer index, ic the contiguous one).
+        ggml_tensor * w = nt(ctx, GGML_TYPE_F32, "w_perm", IC, K * OC);
+        ggml_tensor * x = nt(ctx, GGML_TYPE_F32, "x", IC, T);
+        ggml_tensor * out = ggml_conv_transpose_1d_wperm(ctx, w, x, (int) s, (int) OC);
+        ggml_set_name(out, "out");
+        return out;
+    }
+    // Reference: double-precision CPU scatter, plus the old mul_mat + col2im_1d
+    // composition on the same backend. T is shrunk (the reduction IC and the taps K are
+    // ported; T is only the row count), keeping OC so the tile selection is the real one.
+    std::string verify(ggml_backend_t backend) override {
+        const int64_t vt = T > 12 ? 12 : T;
+        const int64_t OW = (vt - 1) * s + K;
+
+        const size_t nw = (size_t) (IC * K * OC);
+        const size_t nx = (size_t) (IC * vt);
+        std::vector<float> hw(nw), hx(nx);
+        for (auto & v : hw) v = frand();
+        for (auto & v : hx) v = frand();
+
+        ggml_init_params params = {
+            /* .mem_size   = */ ggml_tensor_overhead() * 256 + ggml_graph_overhead_custom(512, false),
+            /* .mem_base   = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        ggml_context * ctx = ggml_init(params);
+        if (!ctx) return "FAIL: ggml_init";
+
+        ggml_tensor * w = nt(ctx, GGML_TYPE_F32, "w_perm", IC, K * OC);
+        ggml_tensor * x = nt(ctx, GGML_TYPE_F32, "x", IC, vt);
+        ggml_tensor * none = ggml_conv_transpose_1d_wperm(ctx, w, x, (int) s, (int) OC);
+        ggml_tensor * col  = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * old  = ggml_col2im_1d(ctx, col, (int) s, (int) OC, 0);
+        ggml_set_name(none, "native");
+        ggml_set_name(old, "old");
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (!buf) { ggml_free(ctx); return "FAIL: alloc_ctx_tensors"; }
+        ggml_backend_tensor_set(w, hw.data(), 0, nw * sizeof(float));
+        ggml_backend_tensor_set(x, hx.data(), 0, nx * sizeof(float));
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 512, false);
+        ggml_build_forward_expand(gf, none);
+        ggml_build_forward_expand(gf, old);
+        ggml_status st = ggml_backend_graph_compute(backend, gf);
+        if (st != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return std::string("FAIL: graph_compute (") + ggml_status_to_string(st) + ")";
+        }
+        const int64_t nn = ggml_nelements(none), no = ggml_nelements(old);
+        if (nn != no || nn != OW * OC) {
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            char m[160];
+            snprintf(m, sizeof(m), "FAIL: nelements native=%lld old=%lld expected=%lld",
+                     (long long) nn, (long long) no, (long long) (OW * OC));
+            return m;
+        }
+        std::vector<float> vn((size_t) nn), vo((size_t) nn);
+        ggml_backend_tensor_get(none, vn.data(), 0, (size_t) nn * sizeof(float));
+        ggml_backend_tensor_get(old,  vo.data(), 0, (size_t) nn * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+
+        // out[t_out, oc] = sum_{k, ic} w[(oc*K + k)*IC + ic] * x[t_in, ic], t_out = t_in*s + k
+        std::vector<double> vc((size_t) nn, 0.0);
+        for (int64_t oc = 0; oc < OC; ++oc) {
+            for (int64_t k = 0; k < K; ++k) {
+                const float * wr = &hw[(size_t) ((oc * K + k) * IC)];
+                for (int64_t t = 0; t < vt; ++t) {
+                    const float * xr = &hx[(size_t) (t * IC)];
+                    double acc = 0.0;
+                    for (int64_t ic = 0; ic < IC; ++ic) acc += (double) wr[ic] * (double) xr[ic];
+                    vc[(size_t) (t * s + k) + (size_t) oc * OW] += acc;
+                }
+            }
+        }
+
+        struct err_t { double max_abs, rel, mean_abs; size_t bad; };
+        auto err_vs = [&](const std::vector<float> & v) {
+            err_t e{0.0, 0.0, 0.0, 0};
+            double scale = 0.0;
+            for (int64_t i = 0; i < nn; ++i) {
+                if (!std::isfinite(v[(size_t) i])) ++e.bad;
+                scale = std::max(scale, std::fabs(vc[(size_t) i]));
+            }
+            for (int64_t i = 0; i < nn; ++i) {
+                const double d = std::fabs(v[(size_t) i] - vc[(size_t) i]);
+                e.max_abs = std::max(e.max_abs, d);
+                e.mean_abs += d;
+            }
+            e.mean_abs /= (double) nn;
+            e.rel = scale > 0 ? e.max_abs / scale : 0.0;
+            return e;
+        };
+        const err_t en = err_vs(vn), eo = err_vs(vo);
+        double d_no = 0.0, rel_no = 0.0, scale = 0.0;
+        for (int64_t i = 0; i < nn; ++i) {
+            scale = std::max(scale, std::fabs((double) vn[(size_t) i]));
+            d_no = std::max(d_no, std::fabs((double) vn[(size_t) i] - (double) vo[(size_t) i]));
+        }
+        rel_no = scale > 0 ? d_no / scale : 0.0;
+
+        char m[400];
+        snprintf(m, sizeof(m),
+                 "native vs cpu: max=%.3e rel=%.3e | old vs cpu: max=%.3e rel=%.3e | native vs old: max=%.3e rel=%.3e"
+                 "  [T=%lld T_out=%lld nonfinite=%zu/%zu]",
+                 en.max_abs, en.rel, eo.max_abs, eo.rel, d_no, rel_no,
+                 (long long) vt, (long long) OW, en.bad, eo.bad);
+        return std::string((en.bad || eo.bad) ? "FAIL: non-finite  " : "ok   ") + m;
+    }
+};
+
 struct case_conv_transpose_2d : bench_case {
     int64_t IC, OC, IH, IW, KH, KW, stride, N;
     case_conv_transpose_2d(int64_t IC, int64_t OC, int64_t IH, int64_t IW, int64_t KH, int64_t KW, int64_t stride)
@@ -922,6 +1053,8 @@ static std::vector<case_ptr> make_cases() {
     // det's target shape, paired only where the reference fits:
     add(new case_conv2d_direct(464, 96, 256, 64, 3, 3, 1));
     add(new case_conv2d(464, 96, 256, 64, 3, 3, 1));
+    // det's real 9x9 shape (118 GFLOP): fused only, the im2col reference is 3.7 GB.
+    add(new case_conv2d_direct(464, 96, 256, 64, 9, 9, 1));
     for (int64_t oc : { (int64_t) 32, (int64_t) 64, (int64_t) 100, (int64_t) 128, (int64_t) 256 }) {
         add(new case_conv2d_direct(232, 48, 256, oc, 9, 9, 1));
         add(new case_conv2d(232, 48, 256, oc, 9, 9, 1));
@@ -986,6 +1119,13 @@ static std::vector<case_ptr> make_cases() {
     // so this one does NOT get cm1.
     add(new case_conv_transpose_2d(64, 1, 192, 928, 2, 2, 2));
     add(new case_col2im_1d(16, 32, 128, 8));            // K=16, OC=32, T_in=128, s=8
+
+    // --- conv_transpose_1d (native wperm kernel; Higgs DAC / BigVGAN) ---
+    add(new case_conv_transpose_1d(190, 1024, 512, 16, 8));     // Higgs decode ref-utterance stage0
+    add(new case_conv_transpose_1d(960, 1024, 512, 16, 8));     // same stage, 32x scale (saturated)
+    add(new case_conv_transpose_1d(7600, 512, 256, 10, 5));     // Higgs ref decode stage1
+    add(new case_conv_transpose_1d(9600, 64, 32, 6, 3));        // Higgs tail stage (OC=32 tile)
+    add(new case_conv_transpose_1d(2048, 1536, 768, 8, 4));     // BigVGAN stage0, 8x scale
 
     // --- pooling / sampling / pad ---
     add(new case_pool_2d(GGML_OP_POOL_AVG, 64, 64, 128, 2, 2));
@@ -1165,16 +1305,18 @@ static bool run_case(ggml_backend_t backend, bench_case * c, result_t & r) {
 }
 
 static void usage(const char * argv0) {
-    printf("usage: %s [--filter SUBSTR] [--list] [--verify]\n", argv0);
+    printf("usage: %s [--filter SUBSTR] [--var SUBSTR] [--list] [--verify]\n", argv0);
     printf("  --verify  run each case's numeric cross-check instead of timing it\n");
 }
 
 int main(int argc, char ** argv) {
     const char * filter = nullptr;
+    const char * varfilter = nullptr;
     bool list = false;
     bool check = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) filter = argv[++i];
+        else if (strcmp(argv[i], "--var") == 0 && i + 1 < argc) varfilter = argv[++i];
         else if (strcmp(argv[i], "--list") == 0) list = true;
         else if (strcmp(argv[i], "--verify") == 0) check = true;
         else { usage(argv[0]); return 1; }
@@ -1209,6 +1351,7 @@ int main(int argc, char ** argv) {
     if (check) {
         for (auto & c : cases) {
             if (filter && c->op() != std::string(filter) && std::string(c->op()).find(filter) == std::string::npos) continue;
+            if (varfilter && c->vars().find(varfilter) == std::string::npos) continue;
             const std::string r = c->verify(backend);
             printf("%-22s %-52s %s\n", c->op(), c->vars().c_str(),
                    r.empty() ? "(no cross-check defined)" : r.c_str());
@@ -1221,6 +1364,7 @@ int main(int argc, char ** argv) {
 
     for (auto & c : cases) {
         if (filter && c->op() != std::string(filter) && std::string(c->op()).find(filter) == std::string::npos) continue;
+        if (varfilter && c->vars().find(varfilter) == std::string::npos) continue;
         result_t r;
         if (!run_case(backend, c.get(), r)) {
             printf("%-22s %-52s %12s\n", r.op.c_str(), r.vars.c_str(), "FAILED");
