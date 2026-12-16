@@ -72,3 +72,12 @@ manga_translate_cache.json
 
 # local clangd index cache
 .cache/
+
+# local reference sources (third-party / not shipped)
+移植参考/
+漫画翻译参考代码/
+视觉测试案例/
+
+# local agent/tool scratch (self-contained)
+local_memory_docs/
+/.crush/
