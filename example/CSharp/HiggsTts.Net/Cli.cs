@@ -113,6 +113,7 @@ internal static class Cli
         string mode = "synth", refText = "", text = "";
         string? model = null, refWav = null, outPath = null, tokenizer = null, codesFile = null,
             refCodesFile = null, f32Out = null, codesOut = null;
+        int refPadFrames = 0;
         float temperature = 0.9f;
         int topk = 50, seed = 42, maxSteps = 0;   // 0 = predict from text length
         int lookahead = 0, stepFrames = 0;        // 0 = library defaults
@@ -129,6 +130,7 @@ internal static class Cli
                 case "--model": model = args[++i]; break;
                 case "--codes": codesFile = args[++i]; break;
                 case "--ref-codes": refCodesFile = args[++i]; break;
+                case "--ref-pad-frames": refPadFrames = int.Parse(args[++i]); break;
                 case "--dump-codes": codesOut = args[++i]; break;
                 case "--f32": f32Out = args[++i]; break;
                 case "--ref-wav": refWav = args[++i]; break;
@@ -236,7 +238,7 @@ internal static class Cli
         else
         {
             var wav = LoadWav(refWav, out int sr);
-            voice = tts.EncodeReference(wav, sr, refText);
+            voice = tts.EncodeReference(wav, sr, refText, refPadFrames);
             Console.WriteLine($"Prefill: {voice.Rows} frames x 8 codebooks ({sw.Elapsed.TotalMilliseconds:F0} ms)");
         }
         double encMs = sw.Elapsed.TotalMilliseconds;
@@ -375,6 +377,10 @@ Modes:
 Options:
   --model <gguf>       HiggsTTS GGUF (required)
   --codes <file>       'decode' input: flat int32, [T*8] row-major (what 'encode' writes)
+  --ref-pad-frames <n> 'synth'/'encode': add <n> frames (40 ms each) of silence on BOTH
+                       sides of the reference before encoding (default 0 = off). Tight-cut
+                       references make the model swallow the first character ~25% of the
+                       time; 3 recovers 25/26 of those, but ~3% of clean ones go bad
   --ref-codes <file>   'synth'/'encode': skip encoding --ref-wav and use these RVQ codes
                        instead (same flat int32 [T*8] layout)
   --dump-codes <file>  'synth': also write the generated codes (flat int32 [T*8]), so the

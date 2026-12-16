@@ -79,10 +79,17 @@ public sealed class Tts : IDisposable
     ///
     /// This is the one part of a request that does not depend on the text, and it is not
     /// cheap (~125 ms for a 15 s reference), so a server should call <see cref="Warmup"/>
-    /// once per voice at startup instead of letting the first request pay for it.</summary>
-    public ReferenceVoice EncodeReference(float[] audio, int sampleRate, string? refText = null)
+    /// once per voice at startup instead of letting the first request pay for it.
+    ///
+    /// <paramref name="padFrames"/> adds that many 40 ms code frames of silence on <b>both</b>
+    /// sides before encoding (0 = off, the previous behaviour). References cut flush against
+    /// speech make the model swallow the first character of the target about 25% of the time;
+    /// 3 frames recovers 25/26 of those, at the cost of ~3% of clean references going bad —
+    /// hence "screen the output and retry another amount" rather than a fixed guess.</summary>
+    public ReferenceVoice EncodeReference(float[] audio, int sampleRate, string? refText = null,
+                                          int padFrames = 0)
     {
-        var codes = EncodeRef.Run(_rt, _dev, _w, audio, sampleRate);   // int[T, 8]; resamples internally
+        var codes = EncodeRef.Run(_rt, _dev, _w, audio, sampleRate, padFrames);   // int[T, 8]
         int t = codes.GetLength(0);
         var flat = new int[t * Ar.NCb];
         for (int i = 0; i < t; i++)

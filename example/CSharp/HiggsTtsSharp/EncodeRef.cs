@@ -292,11 +292,29 @@ public static class EncodeRef
         return ConvLen(l, 3, 1, 1);
     }
 
+    /// <summary>
+    /// Silence on BOTH ends, in 40 ms code frames (the hop). Reference clips that start or
+    /// end flush against speech make the model open the target with a loud burst that
+    /// swallows the first character — ~25% of clips, and the official pipeline does it too,
+    /// so it is the model's behaviour, not a bug here. 3 frames fixes 25/26 of those at the
+    /// cost of ~3% of clean clips going bad (each amount has its own few victims, so screening
+    /// the output and retrying another amount is the robust flow). See CLAUDE.md.
+    /// </summary>
+    private static float[] PadFrames(float[] wav, int frames)
+    {
+        int pad = frames * Hop;
+        var outp = new float[wav.Length + 2 * pad];
+        Array.Copy(wav, 0, outp, pad, wav.Length);
+        return outp;
+    }
+
     /// <summary>Reference audio -> RVQ codes PT [T, 8]. Mirrors tts.py HiggsTTS.encode_ref.</summary>
-    public static int[,] Run(Runtime rt, Device dev, HiggsWeights w, float[] waveform, int sampleRate)
+    public static int[,] Run(Runtime rt, Device dev, HiggsWeights w, float[] waveform, int sampleRate,
+                             int padFrames = 0)
     {
         var wav = (float[])waveform.Clone();
         if (sampleRate != 24000) wav = Resampler.Resample(wav, sampleRate, 24000);
+        if (padFrames > 0) wav = PadFrames(wav, padFrames);
 
         var sem = Resampler.Resample(wav, 24000, 16000);
         var semPad = new float[sem.Length + 320];
