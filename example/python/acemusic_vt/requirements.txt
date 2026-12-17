@@ -1,0 +1,15 @@
+# Third-party deps for the ACE Music V1 Flash example (Python side).
+#
+# vulkantorch itself is NOT installable: build it (build_win.py / build.sh) and add the repo
+# root to sys.path (see sharing_docs/how-to-write-code.md and acemusic_vt/_paths.py).
+# Model weights: Hugging Face ACE-Music/ACE-Music-V1-Flash, converted with tools/convert/convert_acemusic_to_gguf.py
+# (see sharing_docs/acemusic.md).
+numpy
+scipy
+pyyaml
+tokenizers
+py3langid
+# Only the GGUF converter (tools/convert/convert_acemusic_to_gguf.py) needs this:
+gguf
+# Only the PyQt6 GUI (python -m acemusic_vt.gui) needs this:
+PyQt6

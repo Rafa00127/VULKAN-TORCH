@@ -1,0 +1,6 @@
+numpy>=1.26
+scipy>=1.11
+soundfile>=0.12
+gguf>=0.10
+mir_eval>=0.7
+pretty_midi>=0.2.10
