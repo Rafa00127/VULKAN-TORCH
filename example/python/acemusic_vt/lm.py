@@ -165,7 +165,7 @@ def load_lm_weights(device, lm_dir, head_music_ids=None, record=None):
     return w, ortho_eps
 
 
-INITIAL_STATE_ROWS = 8192
+INITIAL_STATE_ROWS = 16384
 
 
 def load_initial_state(device, width, context):
@@ -344,6 +344,15 @@ class LMEngine:
             self.w, self.ortho_eps = load_lm_weights(device, path, self.music_rows)
         self.vocab = int(spec["vocab_size"])
         self.vocab_size_cfg = self.vocab
+        # The loop start-state table carries one row per position, so its size caps the
+        # context (old GGUF bundles only ship 8192 rows; newer ones 16384).  The decode
+        # graphs view the KV cache in STEP_BUCKETS-wide slices, so a position needs the
+        # bucket above it to fit the context: round the usable context up to the next
+        # bucket, otherwise e.g. 13312 could decode only up to position 8191.
+        table = self.w.get("loop.initial_state")
+        rows = int(table.shape[0]) if table is not None else INITIAL_STATE_ROWS
+        limit = min(self.context, rows)
+        self.context = min(next((b for b in STEP_BUCKETS if b >= limit), limit), rows)
 
         # slot tables per visit
         kv_slots, gdn_slots = [], []

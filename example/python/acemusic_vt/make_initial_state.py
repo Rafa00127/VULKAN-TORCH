@@ -6,9 +6,14 @@ The released checkpoint ships no ``initial_state`` table: the reference builds i
 from ``data/acemusic/loop_initial_state_f32.npy``; without that file it falls back to a
 numpy table with the same distribution (self-consistent, different bits).
 
-    python -m acemusic_vt.make_initial_state [--rows 8192]
+    python -m acemusic_vt.make_initial_state [--rows 16384]
 
 Official data path comes from ACEMUSIC_MODEL_DIR / 移植参考; output goes to data/acemusic.
+
+The GGUF bundle's ``loop.initial_state`` tensor is this table's first ``rows`` rows: the
+LM context cannot exceed it (``lm.INITIAL_STATE_ROWS`` = 16384; rebuild ``lm.f16.gguf``
+with ``convert_acemusic_to_gguf.py --initial-state data/acemusic/loop_initial_state_f32.npy``
+after changing the row count).
 """
 import argparse
 
@@ -19,7 +24,7 @@ from ._paths import DATA
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rows", type=int, default=8192)
+    parser.add_argument("--rows", type=int, default=16384)
     parser.add_argument("--context", type=int, default=24576)
     parser.add_argument("--width", type=int, default=2048)
     args = parser.parse_args()

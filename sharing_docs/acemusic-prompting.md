@@ -34,9 +34,12 @@ CLI/GUI 里显式给出的 `bpm / keyscale / timesignature / language / duration
 - `language` 用小写 2–3 字母代码（如 `en`、`zh`、`ko`）；不指定时由模型从歌词判断。
 - `bpm` 范围 0.08–300；`duration` / `max_duration` 最大 600 秒；不指定 `duration` 时模型自动选时长，
   **最短 30 秒**。
-- **Context 与时长**：音乐 token 速率 25 token/s，context 里还要放提示词与 plan。
-  默认 `context = 4096` 大约能容纳 150 秒歌曲；想生成 3–5 分钟的歌请在 GUI 里把 `LM 上下文 Context`
-  改成 **8192**（约 300 秒；界面最高 16384）。注意改 context 后 LM 会在下次生成时重新载入。
+- **Context 与时长**：音乐 token 速率 25 token/s，context 里还要放提示词、plan（约 400–1000 token），
+  翻唱还要放 ABC 乐谱（约 1000–2500 token）。上限 **16384**（界面/`--context` 都允许到这个值）：
+  4096 ≈ 2.5 分钟；8192 ≈ 5 分钟（带转录谱约 3 分钟）；16384 ≈ 10 分钟（时长上限 600 s）。
+  非档位的值会向上取到 4096/8192/16384（比如 12288 实际按 16384 跑）。
+  想生成 4–5 分钟的歌（尤其带转录谱/长歌词），把 `LM 上下文 Context` 设成 **16384**。
+  注意改 context 后 LM 会在下次生成时重新载入；context 越大 KV 缓存越大（16384 比 8192 多约 0.6 GB 显存）。
 
 ## Caption（描述）怎么写
 
@@ -131,7 +134,7 @@ Small town girl, don't let those city lights change you
 | 移调 | `--score-semitones` / `--score-octaves` / 移调控件 | 整谱 ±12 半音、人声 ±2 八度；先整谱后移人声 |
 | 求解器 | `--sampler` / `--steps` / DiT 求解器 | 默认 `midpoint` 16 区间（32 次前向）；`ab3` 15 区间（16 次） |
 | LM 采样 | `--sampling JSON` / 分阶段采样 JSON | `plan`/`abc`/`music` 三阶段覆盖：temperature 0.05–2，top_k 1–1000，top_p 0.01–1，penalty 1–2，window 0–100 |
-| 上下文 | `--context` / LM 上下文 Context | 默认 4096（≈150 s）；长歌设 8192（≈300 s）或更大 |
+| 上下文 | `--context` / LM 上下文 Context | 默认 4096（≈2.5 min）；4–5 分钟（带谱）设 16384；上限 16384（≈10 min） |
 
 补充：
 

@@ -37,9 +37,12 @@ anything that must be exact.
 - `language` is a lowercase 2–3 letter code (`en`, `zh`, `ko`, ...); the model infers it from lyrics when omitted.
 - `bpm` range 0.08–300; `duration` / `max_duration` up to 600 s; with no `duration` the plan picks the
   length (minimum **30 s**).
-- **Context vs duration**: music tokens run at 25 tokens/s and the prompt/plan also share the context.
-  Default `context = 4096` fits roughly a 150 s song; set **LM Context = 8192** for 3–5 minute songs
-  (≈300 s; the GUI allows up to 16384). Changing context reloads the LM on the next generation.
+- **Context vs duration**: music runs at 25 tokens/s, and the prompt, plan (~400–1000 tokens) and, for a cover,
+  the ABC score (~1000–2500 tokens) share the context. The cap is **16384**: 4096 ≈ 2.5 min; 8192 ≈ 5 min
+  (≈3 min with a cover score); 16384 ≈ 10 min (duration is capped at 600 s). Values between buckets round up
+  to 4096/8192/16384 (e.g. 12288 runs as 16384). For a 4–5 minute song (with a score / long lyrics) set
+  **LM Context = 16384**. Changing context reloads the LM on
+  the next generation; a larger context also grows the KV cache (16384 uses ~0.6 GB more VRAM than 8192).
 
 ## Writing the caption
 
@@ -139,7 +142,7 @@ Prose only guides the plan; these settings are written into the plan directly:
 | Transposition | `--score-semitones` / `--score-octaves` / transpose controls | whole score ±12 semitones, vocal ±2 octaves (whole score first, then vocal) |
 | Solver | `--sampler` / `--steps` / DiT 求解器 | default `midpoint` 16 intervals (32 forwards); `ab3` 15 intervals (16 forwards) |
 | LM sampling | `--sampling JSON` / 分阶段采样 JSON | per-stage `plan`/`abc`/`music`: temperature 0.05–2, top_k 1–1000, top_p 0.01–1, penalty 1–2, window 0–100 |
-| Context | `--context` / LM 上下文 Context | default 4096 (≈150 s); use 8192 (≈300 s) or more for longer songs |
+| Context | `--context` / LM 上下文 Context | default 4096 (≈2.5 min); 8192 for ~5 min plain songs; 16384 for 4–5 min with a score; max 16384 (≈10 min) |
 
 Notes:
 

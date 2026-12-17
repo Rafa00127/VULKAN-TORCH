@@ -85,7 +85,7 @@ official export).
 | `--sampler` | `midpoint` | DiT flow solver: `midpoint` (official default) / `ab3` / `euler` / `euler16` / `euler50` |
 | `--steps` | by solver | solver intervals: midpoint 16 -> 32 forwards, ab3 15 -> 16 forwards, euler 16 |
 | `--sampling JSON` | official defaults | per-stage LM sampling overrides, e.g. `'{"music": {"temperature": 0.9, "top_k": 50}}'` (ranges: temperature 0.05-2, top_k 1-1000, top_p 0.01-1, penalty 1-2, window 0-100) |
-| `--context` | 4096 | LM context in tokens (4096 ≈ 2.5 min audio + prompt; up to 8192) |
+| `--context` | 4096 | LM context in tokens (max 16384; values between buckets round up to 4096/8192/16384): 4096 ≈ 2.5 min; 8192 ≈ 5 min (≈3 min with a cover score); 16384 ≈ 10 min. Music runs at 25 tokens/s and prompt/plan/score share the context |
 | `--streaming` | off | render audio in official streaming windows (first 768 frames = 30.72 s, then 256-frame lookback + 512 new frames = 20.48 s; CLI has no live playback; final WAV uses the same -16 LUFS master) |
 | `-o` / `--out` | `runs/song.wav` | output WAV |
 | `--quiet` | off | no progress logs |
@@ -167,6 +167,12 @@ Four tabs:
     only affects monitoring (the final WAV is still mastered to -16 LUFS as usual). Uncheck for whole-song
     rendering (one DiT pass + one decode after the LM finishes). Streaming keeps LM + DiT + decoder resident
     (~10 GiB weights plus small window graphs); uncheck it if VRAM is tight.
+  - **Playback progress bar**: below the generation progress bar there is a playback row — `▶ 播放结果 /
+    暂停 / ▶ 继续` (play result / pause / resume), `■` stop, a progress slider and the clock (e.g.
+    `1:12.4 / 3:28.0`). While streaming it follows the live preview (slider read-only, total = target length);
+    after generation, `▶ 播放结果` replays the saved WAV through the same sink and volume slider, and the slider
+    can be dragged to seek. The position is the audio actually played by the device, independent of the
+    generation progress bar.
 - **Transcribe (SheetSage2)**: audio/output dir, preset, max-seconds, overlap/lookahead, prompt checkboxes
   (timestamp/downbeat_meter/structure/key/chord task/melody task), melody-only, export options; log and editable ABC
   on the right, with Save ABC and **“send to Generate as cover score”**.
@@ -215,7 +221,8 @@ events + time map → key-aware chord spelling and ABC/MIDI/LAB export.
   official token stream bit-for-bit (logits match the official float32 baseline to ~6e-5).
 - **Streaming VRAM**: streaming keeps LM + DiT + decoder resident at once (~10 GiB weights). Measured on RX 7900 XTX
   (including ~3.5 GiB desktop baseline) the adapter dedicated-usage peak is **~17.9 GiB** for both a 40 s clip and a
-  35 s long-lyrics test — fits a 24 GB card. Uncheck streaming if VRAM is tight.
+  35 s long-lyrics test (LM context 8192). A larger context grows the KV cache linearly (16384 uses ~0.6 GB more than
+  8192) — fits a 24 GB card; uncheck streaming or lower the context if VRAM is tight.
 - **Streaming latency**: a 768-frame DiT window takes ~5 s (short prompt) / ~8.8 s (long lyrics) plus ~2.5 s decode,
   overlapped with the remaining LM tokens. The LM prefix prefill runs in batched causal chunks (128 tokens, then
   32/8-token tail chunks, single-token steps under 8): a 1000-token prefix takes ~0.34 s (was ~10 s token by token).

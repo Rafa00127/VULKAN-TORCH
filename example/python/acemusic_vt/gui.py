@@ -74,13 +74,25 @@ from PyQt6.QtWidgets import (
 )
 
 from ._paths import DATA, DECODER_GGUF, DIT_GGUF, LM_GGUF, ROOT, setup
-from .player import StreamPlayer, preview_pcm_bytes
+from .player import SAMPLE_RATE, StreamPlayer, preview_pcm_bytes
 
 setup()
 DATA_DIR = Path(DATA)
 
 SAMPLERS = ("midpoint", "ab3", "euler", "euler16", "euler50")
 LANGUAGES = ("", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru")
+
+
+def _fmt_time(seconds: float) -> str:
+    """Playback clock: 0:07.3 / 3:28.0."""
+    try:
+        s = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        s = 0.0
+    minutes = int(s // 60)
+    return f"{minutes}:{s - minutes * 60:04.1f}"
+
+
 STAGE_SAMPLING_EXAMPLE = (
     '{\n  "plan":  {"temperature": 1.0, "top_k": 30, "top_p": 0.9, "penalty": 1.0, "window": 0},\n'
     '  "abc":   {"temperature": 0.7, "top_k": 30, "top_p": 0.9, "penalty": 1.005, "window": 100},\n'
@@ -100,6 +112,7 @@ class ModelWorker(QThread):
     sig_error = pyqtSignal(str, str)      # job_id, message
     sig_state = pyqtSignal(dict)          # model manager snapshot
     sig_audio = pyqtSignal(str, bytes)    # job_id, streaming preview Int16 PCM
+    sig_stream = pyqtSignal(str, int, int)  # job_id, committed samples, target samples
 
     def __init__(self, paths: dict):
         super().__init__()
@@ -251,6 +264,7 @@ def _job_generate(w: ModelWorker, p: dict):
     def emit_progress(committed_samples, target_samples):
         if target_samples > 0:
             w.progress(min(99, int(100 * committed_samples / target_samples)))
+        w.sig_stream.emit("gen", int(committed_samples), int(target_samples))
 
     t0 = time.time()
     pcm, info = build_song(
@@ -406,6 +420,15 @@ class GenerateTab(QWidget):
     def __init__(self, main):
         super().__init__()
         self.main = main
+        # playback progress (live streaming preview + replay of the saved WAV)
+        self._generating = False
+        self._stream_total = 0.0
+        self._dragging = False
+        self.last_out_path: str | None = None
+        self.last_seconds = 0.0
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(100)
+        self._play_timer.timeout.connect(self._poll_playback)
         self._build()
 
     def _build(self):
@@ -577,7 +600,11 @@ class GenerateTab(QWidget):
         self.context_spin.setRange(512, 16384)
         self.context_spin.setSingleStep(512)
         self.context_spin.setValue(4096)
-        self.context_spin.setToolTip("LM 上下文窗口（tokens）；更改后 LM 会在下次载入时重建")
+        self.context_spin.setToolTip(
+            "LM 上下文窗口（tokens，最大 16384）：4096 ≈ 2.5 分钟、8192 ≈ 5 分钟（带转录谱约 3 分钟）、"
+            "16384 ≈ 10 分钟；非档位值会自动向上取整到 4096/8192/16384（如 12288 按 16384 跑）。"
+            "提示词 / plan / 翻唱乐谱也占上下文；16384 比 8192 多约 0.6 GB 显存；更改后 LM 会在下次载入时重建"
+        )
         sg.addWidget(QLabel("LM 上下文 Context"), 1, 0)
         sg.addWidget(self.context_spin, 1, 1)
         btn_sample_reset = QPushButton("采样 JSON 填入默认值")
@@ -657,6 +684,34 @@ class GenerateTab(QWidget):
         self.status_label = QLabel("空闲")
         rv.addWidget(self.progress)
         rv.addWidget(self.status_label)
+        # playback progress bar: tracks the live streaming preview and the WAV replay
+        self.play_btn = QPushButton("▶ 播放结果")
+        self.play_btn.setMinimumWidth(96)
+        self.play_btn.setEnabled(False)
+        self.play_btn.setToolTip("播放 / 暂停最近一次生成的 WAV（生成完成后可用）")
+        self.play_btn.clicked.connect(self._on_play_toggle)
+        self.play_stop_btn = QPushButton("■")
+        self.play_stop_btn.setFixedWidth(32)
+        self.play_stop_btn.setEnabled(False)
+        self.play_stop_btn.setToolTip("停止播放")
+        self.play_stop_btn.clicked.connect(self._on_play_stop)
+        self.play_slider = QSlider(Qt.Orientation.Horizontal)
+        self.play_slider.setRange(0, 10000)
+        self.play_slider.setValue(0)
+        self.play_slider.setEnabled(False)
+        self.play_slider.setToolTip("播放进度（流式试听时只显示；播放已保存的 WAV 时可拖动跳转）")
+        self.play_slider.sliderPressed.connect(self._on_play_slider_pressed)
+        self.play_slider.sliderReleased.connect(self._on_play_slider_released)
+        self.play_slider.valueChanged.connect(self._on_play_slider_moved)
+        self.play_time_label = QLabel("0:00.0 / 0:00.0")
+        self.play_time_label.setMinimumWidth(118)
+        self.play_time_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        play_row = QHBoxLayout()
+        play_row.addWidget(self.play_btn)
+        play_row.addWidget(self.play_stop_btn)
+        play_row.addWidget(self.play_slider, 1)
+        play_row.addWidget(self.play_time_label)
+        rv.addLayout(play_row)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 4)
@@ -774,9 +829,20 @@ class GenerateTab(QWidget):
         params = self.collect_params()
         if params is None:
             return
-        if getattr(self.main, "player", None) is not None:
-            self.main.player.start()
-        self.main.submit_job("gen", lambda w: _job_generate(w, params), exclusive=True)
+        player = self._player()
+        if player is not None:
+            player.start()
+        if not self.main.submit_job("gen", lambda w: _job_generate(w, params), exclusive=True):
+            return
+        # playback bar starts from zero; the streaming preview (or the WAV replay) drives it
+        self._generating = True
+        self._stream_total = 0.0
+        self.play_slider.blockSignals(True)
+        self.play_slider.setValue(0)
+        self.play_slider.blockSignals(False)
+        self.play_time_label.setText("0:00.0 / 0:00.0")
+        self._sync_play_controls()
+        self._ensure_play_timer()
         if params.get("streaming"):
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
@@ -791,6 +857,149 @@ class GenerateTab(QWidget):
             self.progress.setValue(max(0, min(99, int(value))))
             self.status_label.setText(f"流式生成中… {value}%")
 
+    # ---- playback progress bar / replay of the saved WAV ----
+    def _player(self):
+        return getattr(self.main, "player", None)
+
+    def _has_output(self) -> bool:
+        return bool(self.last_out_path and Path(self.last_out_path).is_file())
+
+    def _current_total(self) -> float:
+        player = self._player()
+        if player is not None and player.is_file_mode():
+            return player.total_seconds()
+        if player is not None:
+            return max(self._stream_total, player.total_seconds())
+        return self._stream_total
+
+    def _ensure_play_timer(self):
+        if not self._play_timer.isActive():
+            self._play_timer.start()
+
+    def on_stream_progress(self, committed_samples: int, target_samples: int):
+        """Streaming scheduler published more audio: update the playback bar's total."""
+        if target_samples > 0:
+            self._stream_total = max(self._stream_total, target_samples / SAMPLE_RATE)
+        self._ensure_play_timer()
+
+    def _sync_play_controls(self):
+        player = self._player()
+        available = bool(player is not None and player.available)
+        file_mode = bool(player is not None and player.is_file_mode())
+        if not available:
+            self.play_btn.setEnabled(False)
+            self.play_stop_btn.setEnabled(False)
+            self.play_slider.setEnabled(False)
+            return
+        if self._generating:
+            self.play_btn.setEnabled(False)
+            self.play_btn.setText("▶ 播放结果")
+        else:
+            self.play_btn.setEnabled(file_mode or self._has_output())
+            if file_mode:
+                if player.is_paused():
+                    self.play_btn.setText("▶ 继续")
+                elif player.is_playing():
+                    self.play_btn.setText("暂停")
+                else:
+                    self.play_btn.setText("▶ 播放结果")
+            else:
+                self.play_btn.setText("▶ 播放结果")
+        self.play_stop_btn.setEnabled(file_mode)
+        self.play_slider.setEnabled(file_mode)
+
+    def _poll_playback(self):
+        player = self._player()
+        if player is None:
+            self._play_timer.stop()
+            return
+        total = self._current_total()
+        pos = player.position_seconds()
+        if total <= 0:
+            total = max(pos, self.last_seconds if not self._generating else 0.0)
+        if total < pos:
+            total = pos
+        if not self._dragging:
+            frac = 0.0 if total <= 0 else max(0.0, min(1.0, pos / total))
+            self.play_slider.blockSignals(True)
+            self.play_slider.setValue(int(round(frac * self.play_slider.maximum())))
+            self.play_slider.blockSignals(False)
+        self.play_time_label.setText(f"{_fmt_time(pos)} / {_fmt_time(total)}")
+        self._sync_play_controls()
+        if not self._generating and not player.is_playing() and not player.is_paused():
+            self._play_timer.stop()
+
+    def _on_play_toggle(self):
+        player = self._player()
+        if player is None or not player.available or self._generating:
+            return
+        if player.is_file_mode():
+            if player.is_paused():
+                player.resume()
+            elif player.is_playing():
+                player.pause()
+            else:
+                # drained: restart from the beginning
+                self._start_file_playback(0.0)
+            self._ensure_play_timer()
+            self._poll_playback()
+            return
+        path = self.last_out_path
+        if not path or not Path(path).is_file():
+            QMessageBox.information(self, "没有可播放的文件", "先生成一首歌，或确认上次输出的 WAV 还在。")
+            return
+        total = self.last_seconds or self._stream_total
+        start = 0.0
+        if total > 0:
+            start = self.play_slider.value() / max(1, self.play_slider.maximum()) * total
+            if start >= total - 0.2:
+                start = 0.0
+        self._start_file_playback(start)
+
+    def _start_file_playback(self, start_seconds: float):
+        player = self._player()
+        try:
+            player.play_file(self.last_out_path, start_seconds=start_seconds)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "播放失败", str(exc))
+            return
+        self._stream_total = max(self._stream_total, player.total_seconds())
+        self._ensure_play_timer()
+        self._poll_playback()
+
+    def _on_play_stop(self):
+        player = self._player()
+        if player is not None:
+            player.stop()
+        self.play_slider.blockSignals(True)
+        self.play_slider.setValue(0)
+        self.play_slider.blockSignals(False)
+        total = self.last_seconds if not self._generating else self._stream_total
+        self.play_time_label.setText(f"0:00.0 / {_fmt_time(total)}")
+        self._sync_play_controls()
+
+    def _on_play_slider_pressed(self):
+        self._dragging = True
+
+    def _on_play_slider_moved(self, value: int):
+        if not self._dragging:
+            return
+        total = self._current_total()
+        if total > 0:
+            pos = value / max(1, self.play_slider.maximum()) * total
+            self.play_time_label.setText(f"{_fmt_time(pos)} / {_fmt_time(total)}")
+
+    def _on_play_slider_released(self):
+        self._dragging = False
+        player = self._player()
+        if player is not None and player.is_file_mode():
+            total = player.total_seconds()
+            if total > 0:
+                pos = self.play_slider.value() / max(1, self.play_slider.maximum()) * total
+                player.seek_seconds(min(pos, max(0.0, total - 0.05)))
+                self._ensure_play_timer()
+        self._poll_playback()
+
     # ---- results from worker ----
     def append_log(self, line: str):
         self.log_edit.appendPlainText(line)
@@ -798,8 +1007,15 @@ class GenerateTab(QWidget):
 
     def on_done(self, result: dict):
         self.generate_btn.setEnabled(True)
+        self._generating = False
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
+        self.last_out_path = result.get("out_path") or self.last_out_path
+        self.last_seconds = float(result.get("seconds") or 0.0)
+        if self.last_seconds > 0:
+            self._stream_total = self.last_seconds
+        self._ensure_play_timer()
+        self._poll_playback()
         mode = f"，流式 {result.get('windows', 0)} 窗" if result.get("streaming") else ""
         self.status_label.setText(
             f"完成：{result['out_path']}  ({result['seconds']:.1f}s, 用时 {result['elapsed']:.1f}s{mode})"
@@ -817,8 +1033,14 @@ class GenerateTab(QWidget):
 
     def on_error(self, message: str):
         self.generate_btn.setEnabled(True)
+        self._generating = False
         if getattr(self.main, "player", None) is not None:
             self.main.player.stop()
+        self.play_slider.blockSignals(True)
+        self.play_slider.setValue(0)
+        self.play_slider.blockSignals(False)
+        self.play_time_label.setText(f"0:00.0 / {_fmt_time(self.last_seconds)}")
+        self._sync_play_controls()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.status_label.setText("生成失败")
@@ -1412,6 +1634,7 @@ class MainWindow(QMainWindow):
         self.worker.sig_error.connect(self.on_worker_error)
         self.worker.sig_state.connect(self.on_worker_state)
         self.worker.sig_audio.connect(self.on_worker_audio)
+        self.worker.sig_stream.connect(self.on_worker_stream)
 
         self._build_ui()
         self._restore_settings()
@@ -1547,6 +1770,10 @@ class MainWindow(QMainWindow):
     def on_worker_audio(self, job_id: str, data: bytes):
         if job_id == "gen":
             self.player.feed_bytes(data)
+
+    def on_worker_stream(self, job_id: str, committed: int, target: int):
+        if job_id == "gen":
+            self.generate_tab.on_stream_progress(committed, target)
 
     def on_worker_busy(self, job_id: str):
         self.busy_jobs.add(job_id)
