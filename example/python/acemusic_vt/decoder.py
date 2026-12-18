@@ -236,6 +236,12 @@ def _hann_window(n):
     return 0.5 - 0.5 * np.cos(2.0 * np.pi * k / n)
 
 
+try:                                     # scipy's pocketfft is a bit faster and bit-identical here
+    from scipy.fft import irfft as _irfft
+except Exception:                        # pragma: no cover - fall back to numpy
+    _irfft = np.fft.irfft
+
+
 def istft_center_true(spectrum, original_length, n_fft=N_FFT, hop=HOP):
     """spectrum: complex [channels, n_frames, n_fft//2 + 1] -> [channels, original_length].
 
@@ -245,7 +251,7 @@ def istft_center_true(spectrum, original_length, n_fft=N_FFT, hop=HOP):
     ch, freq, n_frames = spectrum.shape
     win = _hann_window(n_fft)
     # irfft along the frequency axis for every frame: [ch, n_fft, n_frames] -> [ch, n_frames, n_fft]
-    frames = np.fft.irfft(spectrum, n=n_fft, axis=-2).transpose(0, 2, 1)
+    frames = _irfft(spectrum, n=n_fft, axis=-2).transpose(0, 2, 1)
     frames *= win[None, None, :]
     expected = n_fft + hop * (n_frames - 1)
     y = np.zeros((ch, expected), dtype=np.float64)
@@ -263,18 +269,18 @@ def istft_center_true(spectrum, original_length, n_fft=N_FFT, hop=HOP):
 
 
 def _chunk_stft(left_right):
-    """Reference channel order -> complex spectrum [2, 4T, 2049].
+    """Reference channel order -> complex spectrum [2, 2049, 4T].
 
     ``left_right`` is the pair of [2(re/im), 4T, 2048] arrays returned by the
     network. The reference builds complex(real, imag) per side, transposes to
     [channels, freq, frames] and appends a zero Nyquist bin.
     """
-    out = []
-    for side in left_right:                      # [2, 4T, 2048]
-        c = side[0] + 1j * side[1]               # [4T, 2048]
-        c = np.concatenate([c, np.zeros((c.shape[0], 1), np.complex64)], axis=1)  # + Nyquist
-        out.append(c.T)                          # [2049, 4T]
-    return np.stack(out, axis=0)                 # [2, 2049, 4T]
+    n = left_right[0].shape[1]
+    out = np.zeros((2, 2049, n), np.complex64)    # Nyquist bin stays zero
+    for i, side in enumerate(left_right):         # [2, 4T, 2048]
+        out[i, :2048, :].real = side[0].T
+        out[i, :2048, :].imag = side[1].T
+    return out
 
 
 class AudioDecoder:

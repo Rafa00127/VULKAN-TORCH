@@ -290,8 +290,8 @@ def penalize(logits, history, penalty, window):
     return out.astype(np.float32)
 
 
-def truncate(probs, top_p=1.0, top_k=0):
-    """Top-k then top-p, ties kept by lowest id (stable descending sort).
+def truncate_support(probs, top_p=1.0, top_k=0):
+    """Support of :func:`truncate`: ``(indices, float32 values)``, or ``None`` for no cut.
 
     The vocabulary is ~280k rows, so a full stable argsort per sampled token was the
     single most expensive host-side step of the plan / ABC stages (~20 ms).  When
@@ -299,14 +299,15 @@ def truncate(probs, top_p=1.0, top_k=0):
     ``top_k`` candidates), a stable sort of just those and a cumulative sum over them;
     a tie at the cut-off (more tokens share the threshold value than there are slots)
     is the only case that needs the full sort, because the id tie-break looks beyond
-    the candidates.
+    the candidates.  Returning the support instead of a dense array lets the sampler
+    work on a few dozen rows (an empty support entry would just be a zero).
     """
     size = probs.size
     top_p = 1.0 if top_p is None else float(top_p)
     top_k = int(top_k or 0)
     limit = min(top_k, size) if top_k > 0 else size
     if limit == size and top_p >= 1.0:
-        return probs
+        return None
     if limit < size:
         sel = np.argpartition(probs, size - limit)[size - limit:]
         cut = probs[sel].min()
@@ -322,9 +323,7 @@ def truncate(probs, top_p=1.0, top_k=0):
             kept = np.where(keep, values, 0.0)
             total = kept.sum()
             if total > 0:
-                out = np.zeros(size, np.float32)
-                out[sel] = kept / total
-                return out
+                return sel, (kept / total).astype(np.float32)
     order = np.argsort(-probs, kind="stable")
     values = probs[order]
     keep = np.zeros(size, bool)
@@ -338,8 +337,17 @@ def truncate(probs, top_p=1.0, top_k=0):
     if total <= 0:
         kept = values.copy()
         total = kept.sum()
-    out = np.zeros(size, np.float32)
-    out[order] = kept / total
+    return order, (kept / total).astype(np.float32)
+
+
+def truncate(probs, top_p=1.0, top_k=0):
+    """Top-k then top-p, ties kept by lowest id (stable descending sort), dense float32."""
+    support = truncate_support(probs, top_p=top_p, top_k=top_k)
+    if support is None:
+        return probs
+    sel, vals = support
+    out = np.zeros(probs.size, np.float32)
+    out[sel] = vals
     return out
 
 
@@ -804,8 +812,11 @@ class LMEngine:
         else:
             ids = None
             rowmap = None
-        work = self._mask_for(stage, logits, head_kind)[0].astype(np.float32)
+        work = self._mask_for(stage, logits, head_kind)[0]
+        if work.dtype != np.float32:
+            work = work.astype(np.float32)
         if recipe["penalty"] != 1 and recipe["window"] > 0 and history:
+            work = work.copy()
             counts = {}
             for tok in history[-recipe["window"]:]:
                 row = tok if rowmap is None else rowmap.get(tok, -1)
@@ -820,13 +831,28 @@ class LMEngine:
         if not np.isfinite(peak):
             raise RuntimeError("sampler: all logits are -inf")
         probs = np.exp(work - peak)
-        probs = truncate(probs, top_p=recipe["top_p"], top_k=recipe["top_k"]).astype(np.float64)
-        probs = np.clip(probs, 0.0, None)
-        total = probs.sum()
+        support = truncate_support(probs, top_p=recipe["top_p"], top_k=recipe["top_k"])
+        if support is None:
+            sel = None
+            kept = probs
+        else:
+            sel, vals = support
+            kept = np.clip(vals.astype(np.float64), 0.0, None)
+            order = np.argsort(sel)                       # ascending ids, as in the dense cdf
+            sel = sel[order]
+            kept = kept[order]
+        total = kept.sum()
         if not np.isfinite(total) or total <= 0:
             raise RuntimeError("sampler: empty distribution")
-        probs /= total
-        row = int(rng.choice(probs.size, p=probs))
+        kept /= total
+        # Draw like np.random.Generator.choice(..., p=p): cumulative over ascending ids and
+        # one uniform draw; only the (few hundred at most) support rows are touched.
+        cdf = np.cumsum(kept)
+        cdf /= cdf[-1]
+        idx = int(np.searchsorted(cdf, rng.random(), side="right"))
+        if idx >= kept.size:
+            idx = kept.size - 1
+        row = idx if sel is None else int(sel[idx])
         return row if ids is None else ids[row]
 
     # ---- stages ----
