@@ -1085,9 +1085,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     // CrispASR patch (PR #07-metal-aa-snake-beta) — MUST RE-APPLY after ggml bump.
     "AA_SNAKE_BETA",
+    "SNAKE_BETA",
+    "D2S_CROP_ADD",
+    "RMS_NORM_GATED",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1200,9 +1203,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     // CrispASR patch (PR #07-metal-aa-snake-beta) — MUST RE-APPLY after ggml bump.
     "aa_snake_beta(x, log_a, log_b, usf, dsf)",
+    "snake_beta(x, alpha, inv_beta)",
+    "d2s_crop_add(h, s, bias)",
+    "rms_norm_gated(x, w, z)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4541,6 +4547,99 @@ struct ggml_tensor * ggml_snake_1d(
     result->op     = GGML_OP_SNAKE_1D;
     result->src[0] = x;
     result->src[1] = alpha;
+
+    return result;
+}
+
+// ggml_snake_beta
+
+struct ggml_tensor * ggml_snake_beta(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * alpha,
+        struct ggml_tensor  * inv_beta) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(alpha));
+    GGML_ASSERT(ggml_is_contiguous(inv_beta));
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32);
+    GGML_ASSERT(inv_beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(alpha->ne[0] == x->ne[0]);
+    GGML_ASSERT(inv_beta->ne[0] == x->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    ggml_format_name(result, "%s (snake_beta)", x->name);
+
+    result->op     = GGML_OP_SNAKE_BETA;
+    result->src[0] = x;
+    result->src[1] = alpha;
+    result->src[2] = inv_beta;
+
+    return result;
+}
+
+// ggml_d2s_crop_add
+
+struct ggml_tensor * ggml_d2s_crop_add(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * h,
+        struct ggml_tensor  * shortcut,
+        struct ggml_tensor  * bias,
+        int                   st,
+        int                   sf,
+        int                   t0,
+        int                   f0) {
+    GGML_ASSERT(ggml_is_contiguous(h));
+    GGML_ASSERT(ggml_is_contiguous(shortcut));
+    GGML_ASSERT(ggml_is_contiguous(bias));
+    GGML_ASSERT(h->type == GGML_TYPE_F32);
+    GGML_ASSERT(shortcut->type == GGML_TYPE_F32);
+    GGML_ASSERT(bias->type == GGML_TYPE_F32);
+    GGML_ASSERT(st >= 1 && sf >= 1);
+    GGML_ASSERT(h->ne[2] == shortcut->ne[2] * st * sf);
+    GGML_ASSERT(bias->ne[0] == shortcut->ne[2]);
+
+    const int64_t ne[4] = { shortcut->ne[0] * sf, shortcut->ne[1] * st, shortcut->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (d2s_crop_add)", h->name);
+
+    int32_t params[4] = { st, sf, t0, f0 };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_D2S_CROP_ADD;
+    result->src[0] = h;
+    result->src[1] = shortcut;
+    result->src[2] = bias;
+
+    return result;
+}
+
+// ggml_rms_norm_gated
+
+struct ggml_tensor * ggml_rms_norm_gated(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * z,
+        float                 eps) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(weight));
+    GGML_ASSERT(ggml_is_contiguous(z));
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(z->type == GGML_TYPE_F32);
+    GGML_ASSERT(weight->ne[0] == x->ne[0]);
+    GGML_ASSERT(ggml_nelements(x) == ggml_nelements(z));
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    ggml_format_name(result, "%s (rms_norm_gated)", x->name);
+
+    ggml_set_op_params(result, &eps, sizeof(eps));
+
+    result->op     = GGML_OP_RMS_NORM_GATED;
+    result->src[0] = x;
+    result->src[1] = weight;
+    result->src[2] = z;
 
     return result;
 }

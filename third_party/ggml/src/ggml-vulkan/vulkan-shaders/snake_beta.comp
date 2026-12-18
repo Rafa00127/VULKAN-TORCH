@@ -1,0 +1,32 @@
+#version 450
+
+// snake_beta: fused SnakeBeta activation with parameters broadcast along innermost dim F (ne0).
+// y[i] = x[i] + inv_beta[i % F] * sin(x[i] * alpha[i % F])^2
+// Works for both Bottleneck1D ([T, C], ne0=C) and DecoderBlock 2D ([C, T, F], ne0=F).
+//
+// Binding 0: x        (F32, ne elements)
+// Binding 1: alpha    (F32, F elements)
+// Binding 2: inv_beta (F32, F elements)
+// Binding 3: dst      (F32, ne elements)
+
+layout (binding = 0) readonly  buffer X { float data_x[]; };
+layout (binding = 1) readonly  buffer A { float data_a[]; };
+layout (binding = 2) readonly  buffer B { float data_b[]; };
+layout (binding = 3) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint ne;
+    uint F;
+} p;
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_LocalInvocationID.x;
+    if (idx >= p.ne) return;
+
+    const uint f = idx % p.F;
+    const float x = data_x[idx];
+    const float s = sin(x * data_a[f]);
+    data_d[idx] = x + (s * s) * data_b[f];
+}

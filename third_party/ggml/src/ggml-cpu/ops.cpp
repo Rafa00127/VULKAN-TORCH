@@ -6280,6 +6280,85 @@ void ggml_compute_forward_snake_1d(const ggml_compute_params* params, ggml_tenso
     }
 }
 
+void ggml_compute_forward_snake_beta(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* x = dst->src[0];
+    const ggml_tensor* alpha = dst->src[1];
+    const ggml_tensor* inv_beta = dst->src[2];
+    const int64_t n = ggml_nelements(x);
+    const int64_t F = x->ne[0];
+    const float* xd = (const float*)x->data;
+    const float* ad = (const float*)alpha->data;
+    const float* bd = (const float*)inv_beta->data;
+    float* yd = (float*)dst->data;
+    const int64_t i0 = (n * params->ith) / params->nth;
+    const int64_t i1 = (n * (params->ith + 1)) / params->nth;
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t f = idx % F;
+        const float xv = xd[idx];
+        const float s = sinf(xv * ad[f]);
+        yd[idx] = xv + s * s * bd[f];
+    }
+}
+
+void ggml_compute_forward_d2s_crop_add(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* h = dst->src[0];
+    const ggml_tensor* sh = dst->src[1];
+    const ggml_tensor* bias = dst->src[2];
+    const int32_t* p = (const int32_t*)dst->op_params;
+    const int64_t st = p[0], sf = p[1], t0 = p[2], f0 = p[3];
+    const int64_t F_big = h->ne[0], T_big = h->ne[1];
+    const int64_t F_in = sh->ne[0], T_in = sh->ne[1];
+    const int64_t F_out = dst->ne[0], T_out = dst->ne[1];
+    const int64_t n = ggml_nelements(dst);
+    const float* hd = (const float*)h->data;
+    const float* sd = (const float*)sh->data;
+    const float* bd = (const float*)bias->data;
+    float* yd = (float*)dst->data;
+    const int64_t i0 = (n * params->ith) / params->nth;
+    const int64_t i1 = (n * (params->ith + 1)) / params->nth;
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t of = idx % F_out;
+        const int64_t tmp = idx / F_out;
+        const int64_t ot = tmp % T_out;
+        const int64_t c = tmp / T_out;
+        const int64_t ot_big = ot + t0;
+        const int64_t of_big = of + f0;
+        const int64_t c_in = (of_big % sf) + sf * ((ot_big % st) + st * c);
+        const float hv = hd[(c_in * T_big + (ot_big / st)) * F_big + (of_big / sf)];
+        const float sv = sd[(c * T_in + (ot / st)) * F_in + (of / sf)];
+        yd[idx] = hv + sv + bd[c];
+    }
+}
+
+void ggml_compute_forward_rms_norm_gated(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* x = dst->src[0];
+    const ggml_tensor* w = dst->src[1];
+    const ggml_tensor* z = dst->src[2];
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    const int64_t dim = x->ne[0];
+    const int64_t nrows = ggml_nelements(x) / dim;
+    const float* xd = (const float*)x->data;
+    const float* wd = (const float*)w->data;
+    const float* zd = (const float*)z->data;
+    float* yd = (float*)dst->data;
+    const int64_t r0 = (nrows * params->ith) / params->nth;
+    const int64_t r1 = (nrows * (params->ith + 1)) / params->nth;
+    for (int64_t r = r0; r < r1; ++r) {
+        const float* xr = xd + r * dim;
+        const float* zr = zd + r * dim;
+        float* yr = yd + r * dim;
+        double sum = 0.0;
+        for (int64_t i = 0; i < dim; ++i) sum += (double)xr[i] * xr[i];
+        const float inv = 1.0f / sqrtf((float)(sum / (double)dim) + eps);
+        for (int64_t i = 0; i < dim; ++i) {
+            const float zv = zr[i];
+            const float silu_z = zv / (1.0f + expf(-zv));
+            yr[i] = xr[i] * inv * wd[i] * silu_z;
+        }
+    }
+}
+
 // ggml_compute_forward_im2col_back_f32
 
 void ggml_compute_forward_im2col_back_f32(const ggml_compute_params* params, ggml_tensor* dst) {

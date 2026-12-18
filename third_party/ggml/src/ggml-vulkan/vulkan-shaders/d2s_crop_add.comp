@@ -1,0 +1,54 @@
+#version 450
+
+// d2s_crop_add: fused audio-decoder block epilogue.
+// Combines depth-to-space phase interleave, spatial crop (t0, f0), nearest-neighbour
+// shortcut upsampling (st, sf), residual add, and per-channel bias add in one pass.
+//
+// Binding 0: h        PT [cout*st*sf, T_big, F_big]  (ggml ne=[F_big, T_big, cout*st*sf])
+// Binding 1: shortcut PT [cout, T_in, F_in]          (ggml ne=[F_in, T_in, cout])
+// Binding 2: bias     PT [cout]                      (ggml ne=[cout])
+// Binding 3: dst      PT [cout, T_out, F_out]        (ggml ne=[F_out, T_out, cout])
+
+layout (binding = 0) readonly  buffer H { float data_h[]; };
+layout (binding = 1) readonly  buffer S { float data_s[]; };
+layout (binding = 2) readonly  buffer B { float data_bias[]; };
+layout (binding = 3) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint ne;
+    uint F_big;
+    uint T_big;
+    uint F_in;
+    uint T_in;
+    uint F_out;
+    uint T_out;
+    uint cout;
+    uint st;
+    uint sf;
+    uint t0;
+    uint f0;
+} p;
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_LocalInvocationID.x;
+    if (idx >= p.ne) return;
+
+    const uint of  = idx % p.F_out;
+    const uint tmp = idx / p.F_out;
+    const uint ot  = tmp % p.T_out;
+    const uint c   = tmp / p.T_out;
+
+    const uint ot_big = ot + p.t0;
+    const uint of_big = of + p.f0;
+    const uint it_big = ot_big / p.st;
+    const uint t_slot = ot_big % p.st;
+    const uint if_big = of_big / p.sf;
+    const uint f_slot = of_big % p.sf;
+
+    const uint c_in = f_slot + p.sf * (t_slot + p.st * c);
+    const float hv  = data_h[(c_in * p.T_big + it_big) * p.F_big + if_big];
+    const float sv  = data_s[(c * p.T_in + (ot / p.st)) * p.F_in + (of / p.sf)];
+    data_d[idx]     = hv + sv + data_bias[c];
+}

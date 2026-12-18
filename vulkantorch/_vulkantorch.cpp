@@ -63,8 +63,9 @@ PYBIND11_MODULE(_vulkantorch, m) {
         .def("__repr__", &Tensor::repr);
 
     py::class_<Graph>(m, "Graph")
-        .def(py::init<Runtime&>(), py::arg("runtime"))
-        .def(py::init<Runtime&, Device>(), py::arg("runtime"), py::arg("device"))
+        .def(py::init<Runtime&, size_t>(), py::arg("runtime"), py::arg("max_nodes") = 16384)
+        .def(py::init<Runtime&, Device, size_t>(), py::arg("runtime"), py::arg("device"),
+             py::arg("max_nodes") = 16384)
         .def("enter", &Graph::enter)
         .def("exit", &Graph::exit)
         .def("input", py::overload_cast<const std::vector<int64_t>&>(&Graph::input),
@@ -250,4 +251,14 @@ PYBIND11_MODULE(_vulkantorch, m) {
     m.def("im2col_rafa", [](const Tensor& x, int K, int s0, int p0, int d0) {
         return im2col_rafa(x, K, s0, p0, d0, GGML_TYPE_F32);
     }, py::arg("x"), py::arg("K"), py::arg("s0"), py::arg("p0"), py::arg("d0"));
+    m.def("gated_delta_net", &gated_delta_net, py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("g"), py::arg("beta"), py::arg("state"));
+    m.def("solve_tri", &solve_tri, py::arg("a"), py::arg("b"));
+    m.def("l2_norm", &l2_norm, py::arg("a"), py::arg("eps") = 1e-6f);
+    m.def("swiglu_split", &swiglu_split, py::arg("a"), py::arg("b"));
+    m.def("snake_beta", &snake_beta, py::arg("x"), py::arg("alpha"), py::arg("inv_beta"));
+    m.def("d2s_crop_add", &d2s_crop_add, py::arg("h"), py::arg("shortcut"), py::arg("bias"),
+          py::arg("st"), py::arg("sf"), py::arg("t0"), py::arg("f0"));
+    m.def("rms_norm_gated", &rms_norm_gated, py::arg("x"), py::arg("weight"), py::arg("z"),
+          py::arg("eps") = 1e-6f);
 }

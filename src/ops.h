@@ -143,4 +143,17 @@ Tensor pad(const Tensor& a, int p0, int p1, int p2, int p3);
 // elementwise clamp  min(a, max) -> [min_v, max_v].
 Tensor clamp(const Tensor& a, float min_v, float max_v);
 
+// Existing ggml ops exposed for Qwen3.5 / GDN / ACE Music
+Tensor gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v,
+                       const Tensor& g, const Tensor& beta, const Tensor& state);
+Tensor solve_tri(const Tensor& a, const Tensor& b);
+Tensor l2_norm(const Tensor& a, float eps = 1e-6f);
+Tensor swiglu_split(const Tensor& a, const Tensor& b);
+
+// Fused custom Vulkan/CPU ops for ACE Music / Qwen3.5
+Tensor snake_beta(const Tensor& x, const Tensor& alpha, const Tensor& inv_beta);
+Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
+                    int st, int sf, int t0, int f0);
+Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps = 1e-6f);
+
 }  // namespace vt

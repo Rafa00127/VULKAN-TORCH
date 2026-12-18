@@ -1,0 +1,54 @@
+#version 450
+
+// rms_norm_gated: fused Qwen3.5 RMSNormGated:
+//   y[row, i] = (x[row, i] / sqrt(mean(x[row]^2) + eps)) * weight[i] * silu(z[row, i])
+//
+// Binding 0: x      (F32, nrows * D contiguous)
+// Binding 1: weight (F32, D contiguous, plain weight)
+// Binding 2: z      (F32, nrows * D contiguous)
+// Binding 3: dst    (F32, nrows * D contiguous)
+
+layout (binding = 0) readonly  buffer X { float data_x[]; };
+layout (binding = 1) readonly  buffer W { float data_w[]; };
+layout (binding = 2) readonly  buffer Z { float data_z[]; };
+layout (binding = 3) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint nrows;
+    uint dim;
+    float eps;
+} p;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+shared float sh[128];
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    if (row >= p.nrows) return;
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = row * p.dim;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += 128u) {
+        const float v = data_x[base + i];
+        sum += v * v;
+    }
+    sh[tid] = sum;
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sh[tid] += sh[tid + s];
+        }
+        barrier();
+    }
+
+    const float inv_rms = inversesqrt(sh[0] / float(p.dim) + p.eps);
+    for (uint i = tid; i < p.dim; i += 128u) {
+        const float zv = data_z[base + i];
+        const float silu_z = zv / (1.0f + exp(-zv));
+        data_d[base + i] = data_x[base + i] * inv_rms * data_w[i] * silu_z;
+    }
+}

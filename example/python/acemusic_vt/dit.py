@@ -332,7 +332,7 @@ class _Tower:
         m = np.where(np.arange(T)[None, :] <= np.arange(T)[:, None], 0.0, -np.inf).astype(np.float32)
         return vt.cast(g.input([T, T], m.tobytes()), vt.F16)
 
-    def _layer_range(self, g, x, pos, lo, hi, T, consts, P, audio_start, mask):
+    def _layer_range(self, g, x, pos, lo, hi, T, zero_state, rev_ids, audio_start, mask):
         cfg = self.cfg
         w = self.w
         p = self.prefix
@@ -345,31 +345,28 @@ class _Tower:
                     residual = x
                     h = Q.rmsnorm(x, w[lp + "input_layernorm.weight"], cfg.eps)
                     if reverse:
-                        h = Q.gdn_seq(w, lp, vt.matmul(P, h), cfg, consts, T)
-                        h = vt.matmul(P, h)
+                        h = Q.gdn_seq(w, lp, vt.get_rows(h, rev_ids), cfg, zero_state, T)
+                        h = vt.get_rows(h, rev_ids)
                     else:
-                        h = Q.gdn_seq(w, lp, h, cfg, consts, T)
+                        h = Q.gdn_seq(w, lp, h, cfg, zero_state, T)
                     x = vt.add(residual, h)
                     residual = x
                     h = Q.rmsnorm(x, w[lp + "post_attention_layernorm.weight"], cfg.eps)
-                    h = vt.linear(Q.silu_mul(vt.linear(h, w[lp + "mlp.gate_proj.weight"]),
-                                             vt.linear(h, w[lp + "mlp.up_proj.weight"])),
-                                  w[lp + "mlp.down_proj.weight"])
+                    h = Q.mlp_block(w, lp, h)
                     x = vt.add(residual, h)
                 else:
-                    x = Q.layer_seq(w, p, li, x, cfg, pos, mask, T, consts)
+                    x = Q.layer_seq(w, p, li, x, cfg, pos, mask, T, zero_state)
                 continue
             # refiner layer (18..23): mixer, refiner read on the audio rows, residual, MLP
             residual = x
             h = Q.rmsnorm(x, w[lp + "input_layernorm.weight"], cfg.eps)
             if ltype == "linear_attention":
-                h_scan = vt.matmul(P, h) if reverse else h
-                mixed, q_raw = Q.gdn_seq(w, lp, h_scan, cfg, consts, T, return_query=True)
+                h_scan = vt.get_rows(h, rev_ids) if reverse else h
+                mixed, query = Q.gdn_seq(w, lp, h_scan, cfg, zero_state, T, return_query=True)
                 heads, width = cfg.lin_v_heads, cfg.lin_v_dim
-                query = vt.contiguous(q_raw.transpose(0, 1))       # [T, H, K]
                 if reverse:
-                    mixed = vt.matmul(P, mixed)
-                    qf = vt.matmul(P, vt.contiguous(vt.reshape(query, [T, heads * width])))
+                    mixed = vt.get_rows(mixed, rev_ids)
+                    qf = vt.get_rows(vt.reshape(query, [T, heads * width]), rev_ids)
                     query = vt.reshape(qf, [T, heads, width])
             else:
                 mixed, query = Q.attn_seq(w, lp, h, cfg, pos, mask, T, return_query=True)
@@ -403,9 +400,7 @@ class _Tower:
             x = vt.add(residual, mixed)
             residual = x
             h = Q.rmsnorm(x, w[lp + "post_attention_layernorm.weight"], cfg.eps)
-            h = vt.linear(Q.silu_mul(vt.linear(h, w[lp + "mlp.gate_proj.weight"]),
-                                     vt.linear(h, w[lp + "mlp.up_proj.weight"])),
-                          w[lp + "mlp.down_proj.weight"])
+            h = Q.mlp_block(w, lp, h)
             x = vt.add(residual, h)
         return x
 
@@ -432,10 +427,10 @@ class DiT:
             self.w, self.config, self.text_cfg, self.back_cfg = load_dit_weights(device, p)
         self.tokenizer = HFTokenizer(tok_path)
         self.sampler_settings = self.config["sampler"]
-        self.consts = Q.make_consts(device, CHUNK)
-        self._const_cache = {CHUNK: self.consts}
+        self._zero_state_mem, self._zero_state = Q.make_zero_gdn_state(device, self.back_cfg)
         self._encoder_cache = {}
-        self._perm_cache = {}
+        self._rev_cache = {}
+        self._pos_cache = {}
         # Cached streaming-window flow graphs (same condition + window size).
         self._flow_cache = {}
         self._flow_cond_digest = None
@@ -445,16 +440,27 @@ class DiT:
         self._freqs_t = self._freq_mem.tensor([128], freqs.tobytes())
 
     # ---- helpers ----
-    def _perm(self, T):
-        """P [T, T] row-reversal matrix as a device tensor (cached)."""
-        key = T
-        t = self._perm_cache.get(key)
-        if t is None:
-            P = np.fliplr(np.eye(T, dtype=np.float32))
-            mem = vt.Memory(self.device, P.nbytes + 64)
-            t = mem.tensor([T, T], np.ascontiguousarray(P).tobytes())
-            self._perm_cache[key] = t
-        return t
+    def _rev_ids(self, T):
+        """Device-resident i32 [T] row-reversal indices [T-1, ..., 0] (cached)."""
+        hit = self._rev_cache.get(T)
+        if hit is None:
+            idx = np.arange(T - 1, -1, -1, dtype=np.int32)
+            mem = vt.Memory(self.device, idx.nbytes + 64)
+            t = mem.tensor([T], vt.I32 if hasattr(vt, "I32") else 26, idx.tobytes())
+            self._rev_cache[T] = (mem, t)
+            return t
+        return hit[1]
+
+    def _pos_ids(self, T):
+        """Device-resident i32 [T] ascending positions [0, ..., T-1] (cached)."""
+        hit = self._pos_cache.get(T)
+        if hit is None:
+            idx = np.arange(T, dtype=np.int32)
+            mem = vt.Memory(self.device, idx.nbytes + 64)
+            t = mem.tensor([T], vt.I32 if hasattr(vt, "I32") else 26, idx.tobytes())
+            self._pos_cache[T] = (mem, t)
+            return t
+        return hit[1]
 
     def _read(self, t):
         return np.frombuffer(t.to_bytes(), np.float32).reshape(t.shape).copy()
@@ -473,28 +479,19 @@ class DiT:
         prefix = "pe." if tower_key == "prompt" else "le."
         cfg = self.text_cfg
         w = self.w
-        P = self._perm(T)
-        groups = _groups(cfg.layer_types, T)
-        hidden = None
-        for gi, (lo, hi) in enumerate(groups):
-            g = vt.Graph(self.rt, self.device)
-            g.enter()
-            Q.set_acc(g)
-            if gi == 0:
-                ids_t = g.input_i32([T], np.asarray(ids, np.int32).tobytes())
-                x = vt.get_rows(w[prefix + "embed_tokens.weight"], ids_t)
-            else:
-                x = g.input([T, cfg.hidden], hidden.tobytes())
-            has_attn = any(cfg.layer_types[i] == "full_attention" for i in range(lo, hi))
-            pos = g.input_i32([T], np.arange(T, dtype=np.int32).tobytes()) if has_attn else None
-            tower = _Tower(w, prefix, cfg, self.device, causal=True)
-            mask = tower._mask(g, T) if has_attn else None
-            x = tower._layer_range(g, x, pos, lo, hi, T, self.consts, P, None, mask)
-            if gi == len(groups) - 1:
-                x = Q.rmsnorm(x, w[prefix + "norm.weight"], cfg.eps)
-            g.exit()
-            x.mark_output()
-            hidden = self._read(x)
+        pos = self._pos_ids(T)
+        g = vt.Graph(self.rt, self.device)
+        g.enter()
+        Q.set_acc(g)
+        ids_t = g.input_i32([T], np.asarray(ids, np.int32).tobytes())
+        x = vt.get_rows(w[prefix + "embed_tokens.weight"], ids_t)
+        tower = _Tower(w, prefix, cfg, self.device, causal=True)
+        mask = tower._mask(g, T)
+        x = tower._layer_range(g, x, pos, 0, len(cfg.layer_types), T, self._zero_state, None, None, mask)
+        x = Q.rmsnorm(x, w[prefix + "norm.weight"], cfg.eps)
+        g.exit()
+        x.mark_output()
+        hidden = self._read(x)
         self._encoder_cache[cache_key] = hidden
         if len(self._encoder_cache) > 8:
             self._encoder_cache.pop(next(iter(self._encoder_cache)))
@@ -509,118 +506,117 @@ class DiT:
 
     # ---- flow model / backbone ----
     def _build_flow_graphs(self, S, prompt, lyric, source, mask, codes, seed_noise):
-        """Build (and allocate) the forward graphs for one latent shape.
+        """Build (and allocate) the single-graph ODE forward for one latent shape.
 
-        Inputs that change per ODE step (value, time) stay settable; the rest is fixed.
-        Returns a closure ``forward(value, t) -> velocity [S, 128]``.
+        ODE-invariant projections (``prefix_h``, ``static_tail``, ``music_h``) are
+        precomputed once into device memory (mirroring ``prepare_window`` in the reference),
+        and native Vulkan ``gated_delta_net`` keeps the entire 24-layer backbone in ONE
+        static graph (~650 nodes) with zero host round-trips between layers.
         """
         cfg = self.back_cfg
         w = self.w
         Tp, Tl = prompt.shape[0], lyric.shape[0]
-        T = Tp + Tl + 1 + 1 + S
+        prefix_len = Tp + Tl + 1
+        T = prefix_len + 1 + S
         audio_start = T - S
-        P = self._perm(T)
-        groups = _groups(cfg.layer_types, T)
-        pos_bytes = np.arange(T, dtype=np.int32).tobytes()
+
+        # 1. Precompute ODE-invariant prefix_h [Tp+Tl+1, 2048] and static_tail [S, 6144] once.
+        g_prep = vt.Graph(self.rt, self.device)
+        g_prep.enter()
+        Q.set_acc(g_prep)
+        prompt_in = g_prep.input([Tp, 1024], np.ascontiguousarray(prompt, np.float32).tobytes())
+        lyric_in = g_prep.input([Tl, 1024], np.ascontiguousarray(lyric, np.float32).tobytes())
+        source_in = g_prep.input([S, 128], np.ascontiguousarray(source, np.float32).tobytes())
+        mask_in = g_prep.input_i32([S], np.asarray(mask, np.int32).tobytes())
+        pos_np = np.arange(S, dtype=np.int64)
+        marks = np.where(pos_np % 5 == 0, np.minimum(pos_np // 5 + 1, 4095), 0).astype(np.int32)
+        marks_in = g_prep.input_i32([S], marks.tobytes())
+        prompt_h = vt.add(vt.linear(prompt_in, w["model.prompt_proj.weight"]), w["model.prompt_proj.bias"])
+        lyric_h = vt.add(vt.linear(lyric_in, w["model.lyric_proj.weight"]), w["model.lyric_proj.bias"])
+        vocal = vt.reshape(w["model.vocal_ref_encoder.null_token"], [1, 2048])
+        prefix_out = vt.concat(vt.concat(prompt_h, lyric_h, 0), vocal, 0)
+        src_emb = vt.add(vt.linear(source_in, w["model.src_proj.weight"]), w["model.src_proj.bias"])
+        mask_emb = vt.get_rows(w["model.embeddings.mask_embed.weight"], mask_in)
+        time_emb = vt.get_rows(w["model.embeddings.time_embed.weight"], marks_in)
+        tail_out = vt.concat(vt.concat(src_emb, mask_emb, 1), time_emb, 1)
+        prefix_out.mark_output()
+        tail_out.mark_output()
+        g_prep.exit()
+        prefix_bytes = prefix_out.to_bytes()
+        tail_bytes = tail_out.to_bytes()
+
+        # Keep prefix_h, static_tail and music_h resident in device memory (never re-uploaded per ODE step).
+        music_bytes_n = S * 2048 * 4
+        win_mem = vt.Memory(self.device, len(prefix_bytes) + len(tail_bytes) + music_bytes_n + 256)
+        prefix_dev = win_mem.tensor([prefix_len, 2048], prefix_bytes)
+        tail_dev = win_mem.tensor([S, 6144], tail_bytes)
+        music_dev = win_mem.tensor([S, 2048], bytes(music_bytes_n))
+
+        # Tiny reusable graph: update music_dev once per streaming window when codes change.
+        g_mus = vt.Graph(self.rt, self.device)
+        g_mus.enter()
+        Q.set_acc(g_mus)
+        codes_in = g_mus.input_i32([S], np.ascontiguousarray(codes, np.int32).tobytes())
+        music_emb = vt.get_rows(w["model.embeddings.ace_music_token_embed.weight"], codes_in)
+        music_h = vt.linear(music_emb, w["model.embeddings.ace_music_token_proj.weight"])
+        vt.cpy(music_h, music_dev)
+        g_mus.exit()
+        g_mus.alloc_static()
+        g_mus.compute_static()
+
+        # 2. Single static graph for the entire 24-layer ODE step (only v & t_in are host inputs).
+        pos_dev = self._pos_ids(T)
+        rev_dev = self._rev_ids(T)
         tower = _Tower(w, "", cfg, self.device, causal=False, has_refiner=True, bidirectional=True)
-        graphs = []           # list of dicts: graph + inputs + output
 
-        def add_flow_prefix(g):
-            """Inputs -> packed [T, 2048] (prompt/lyric projections, audio embeddings, timestep token)."""
-            v = g.input([S, 128], np.zeros((S, 128), np.float32).tobytes())        # "value": settable
-            t_in = g.input([1], np.zeros(1, np.float32).tobytes())                 # "time": settable
-            prompt_in = g.input([Tp, 1024], np.ascontiguousarray(prompt, np.float32).tobytes())
-            lyric_in = g.input([Tl, 1024], np.ascontiguousarray(lyric, np.float32).tobytes())
-            source_in = g.input([S, 128], np.ascontiguousarray(source, np.float32).tobytes())
-            mask_in = g.input_i32([S], np.asarray(mask, np.int32).tobytes())
-            codes_in = g.input_i32([S], np.asarray(codes, np.int32).tobytes())
-            # project text
-            prompt_h = vt.add(vt.linear(prompt_in, w["model.prompt_proj.weight"]), w["model.prompt_proj.bias"])
-            lyric_h = vt.add(vt.linear(lyric_in, w["model.lyric_proj.weight"]), w["model.lyric_proj.bias"])
-            vocal = vt.reshape(w["model.vocal_ref_encoder.null_token"], [1, 2048])
-            prefix_h = vt.concat(vt.concat(prompt_h, lyric_h, 0), vocal, 0)        # [Tp+Tl+1, 2048]
-            # audio embeddings
-            src_emb = vt.add(vt.linear(source_in, w["model.src_proj.weight"]), w["model.src_proj.bias"])
-            mask_emb = vt.get_rows(w["model.embeddings.mask_embed.weight"], mask_in)
-            pos_np = np.arange(S, dtype=np.int64)
-            marks = np.where(pos_np % 5 == 0, np.minimum(pos_np // 5 + 1, 4095), 0).astype(np.int32)
-            marks_in = g.input_i32([S], marks.tobytes())
-            time_emb = vt.get_rows(w["model.embeddings.time_embed.weight"], marks_in)
-            static_tail = vt.concat(vt.concat(src_emb, mask_emb, 1), time_emb, 1)  # [S, 6144]
-            music_emb = vt.get_rows(w["model.embeddings.ace_music_token_embed.weight"], codes_in)
-            music_h = vt.linear(music_emb, w["model.embeddings.ace_music_token_proj.weight"])
-            target_emb = vt.add(vt.linear(v, w["model.target_proj.weight"]), w["model.target_proj.bias"])
-            audio_flat = vt.concat(target_emb, static_tail, 1)                      # [S, 8192]
-            audio_h = vt.add(vt.linear(audio_flat, w["model.proj_in.weight"]), w["model.proj_in.bias"])
-            audio_h = vt.add(audio_h, music_h)
-            # timestep token t_embed(time): sinusoidal -> MLP(256->2048->2048)
-            t_row = vt.repeat(vt.reshape(t_in, [1, 1]), [1, 128])   # [1, 128]
-            args = vt.mul(t_row, self._freqs_t)                      # [1, 128]
-            emb = vt.concat(vt.reshape(vt.cos(args), [128]), vt.reshape(vt.sin(args), [128]), 0)
-            emb = vt.reshape(emb, [1, 256])                          # [1, 256]
-            th = vt.add(vt.linear(emb, w["model.t_embed.mlp.0.weight"]), w["model.t_embed.mlp.0.bias"])
-            th = vt.add(vt.linear(vt.silu(th), w["model.t_embed.mlp.2.weight"]), w["model.t_embed.mlp.2.bias"])
-            packed = vt.concat(vt.concat(prefix_h, th, 0), audio_h, 0)   # [T, 2048]
-            return v, t_in, packed, codes_in
+        g = vt.Graph(self.rt, self.device, max_nodes=16384)
+        g.enter()
+        Q.set_acc(g)
+        v_in = g.input([S, 128], np.zeros((S, 128), np.float32).tobytes())
+        t_in = g.input([1], np.zeros(1, np.float32).tobytes())
 
-        first = True
-        for gi, (lo, hi) in enumerate(groups):
-            g = vt.Graph(self.rt, self.device)
-            g.enter()
-            Q.set_acc(g)
-            entry = {"g": g}
-            if gi == 0:
-                v, t_in, packed, codes_in = add_flow_prefix(g)
-                entry["v"] = v
-                entry["t"] = t_in
-                entry["codes"] = codes_in
-                x = packed
-            else:
-                x = g.input([T, cfg.hidden], np.zeros((T, cfg.hidden), np.float32).tobytes())
-                entry["x"] = x
-            has_attn = any(cfg.layer_types[i] == "full_attention" for i in range(lo, hi))
-            pos_in = g.input_i32([T], pos_bytes) if has_attn else None
-            x = tower._layer_range(g, x, pos_in, lo, hi, T, self.consts, P, audio_start, None)
-            if gi < len(groups) - 1:
-                out = x
-            else:
-                out = Q.rmsnorm(x, w["model.final_norm.weight"], cfg.eps)
-                # audio rows -> depatch -> flow_head
-                audio_out = vt.contiguous(vt.view_2d(out, cfg.hidden, S, cfg.hidden * 4,
-                                                     audio_start * cfg.hidden * 4))
-                depatched = vt.add(vt.linear(audio_out, w["model.proj_out.weight"]), w["model.proj_out.bias"])
-                out = vt.add(vt.linear(depatched, w["model.flow_head.weight"]), w["model.flow_head.bias"])
-            out.mark_output()
-            g.exit()
-            g.alloc_static()
-            entry["out"] = out
-            graphs.append(entry)
+        target_emb = vt.add(vt.linear(v_in, w["model.target_proj.weight"]), w["model.target_proj.bias"])
+        audio_flat = vt.concat(target_emb, tail_dev, 1)                         # [S, 8192]
+        audio_h = vt.add(vt.linear(audio_flat, w["model.proj_in.weight"]), w["model.proj_in.bias"])
+        audio_h = vt.add(audio_h, music_dev)
 
+        # timestep token t_embed(time): sinusoidal -> MLP(256->2048->2048)
+        t_row = vt.repeat(vt.reshape(t_in, [1, 1]), [1, 128])
+        args = vt.mul(t_row, self._freqs_t)
+        emb = vt.concat(vt.reshape(vt.cos(args), [128]), vt.reshape(vt.sin(args), [128]), 0)
+        emb = vt.reshape(emb, [1, 256])
+        th = vt.add(vt.linear(emb, w["model.t_embed.mlp.0.weight"]), w["model.t_embed.mlp.0.bias"])
+        th = vt.add(vt.linear(vt.silu(th), w["model.t_embed.mlp.2.weight"]), w["model.t_embed.mlp.2.bias"])
+
+        x = vt.concat(vt.concat(prefix_dev, th, 0), audio_h, 0)                 # [T, 2048]
+        x = tower._layer_range(g, x, pos_dev, 0, len(cfg.layer_types), T,
+                               self._zero_state, rev_dev, audio_start, None)
+        out = Q.rmsnorm(x, w["model.final_norm.weight"], cfg.eps)
+        audio_out = vt.contiguous(vt.view_2d(out, cfg.hidden, S, cfg.hidden * 4,
+                                             audio_start * cfg.hidden * 4))
+        depatched = vt.add(vt.linear(audio_out, w["model.proj_out.weight"]), w["model.proj_out.bias"])
+        out = vt.add(vt.linear(depatched, w["model.flow_head.weight"]), w["model.flow_head.bias"])
+        out.mark_output()
+        g.exit()
+        g.alloc_static()
+
+        # Keep device memory & helper graph alive on the closure.
         def set_codes(new_codes):
-            """Replace the window's music-token input (for cached window graphs)."""
+            """Recompute music_dev once for a new streaming window."""
             codes_arr = np.ascontiguousarray(new_codes, np.int32)
-            graphs[0]["g"].set_input(graphs[0]["codes"], codes_arr.tobytes())
+            g_mus.set_input(codes_in, codes_arr.tobytes())
+            g_mus.compute_static()
 
         def forward(value, t):
             v = np.ascontiguousarray(value, np.float32)
             tt = np.asarray([float(t)], np.float32)
-            hid = None
-            for gi, entry in enumerate(graphs):
-                g = entry["g"]
-                if gi == 0:
-                    g.set_input(entry["v"], v.tobytes())
-                    g.set_input(entry["t"], tt.tobytes())
-                else:
-                    g.set_input(entry["x"], hid.tobytes())
-                g.compute_static()
-                res = self._read(entry["out"])
-                if gi < len(graphs) - 1:
-                    hid = res
-                else:
-                    return res
-            raise RuntimeError("unreachable")
+            g.set_input(v_in, v.tobytes())
+            g.set_input(t_in, tt.tobytes())
+            g.compute_static()
+            return self._read(out)
 
         forward.set_codes = set_codes
+        forward._keepalive = (win_mem, g_mus, g)
         return forward
 
     def generate(self, music_tokens, condition, seed=None, *, steps=None, sampler="midpoint",
@@ -717,7 +713,10 @@ class DiT:
 
     def close(self):
         self._encoder_cache.clear()
-        self._perm_cache.clear()
+        self._rev_cache.clear()
+        self._pos_cache.clear()
         self._flow_cache.clear()
         self._flow_cond_digest = None
+        self._zero_state = None
+        self._zero_state_mem = None
         self.w = None

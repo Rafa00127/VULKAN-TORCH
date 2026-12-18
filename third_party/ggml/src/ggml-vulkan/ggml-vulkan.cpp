@@ -878,6 +878,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_col2im_1d_f32;
     vk_pipeline pipeline_im2col_rafa_f32, pipeline_im2col_rafa_f32_f16;
     vk_pipeline pipeline_snake_1d_f32;
+    vk_pipeline pipeline_snake_beta_f32;
+    vk_pipeline pipeline_d2s_crop_add_f32;
+    vk_pipeline pipeline_rms_norm_gated_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
     vk_pipeline pipeline_rwkv_wkv7_f32;
@@ -1513,6 +1516,32 @@ struct vk_op_im2col_rafa_push_constants {
 struct vk_op_snake_1d_push_constants {
     uint32_t T;
     uint32_t C;
+};
+
+struct vk_op_snake_beta_push_constants {
+    uint32_t ne;
+    uint32_t F;
+};
+
+struct vk_op_d2s_crop_add_push_constants {
+    uint32_t ne;
+    uint32_t F_big;
+    uint32_t T_big;
+    uint32_t F_in;
+    uint32_t T_in;
+    uint32_t F_out;
+    uint32_t T_out;
+    uint32_t cout;
+    uint32_t st;
+    uint32_t sf;
+    uint32_t t0;
+    uint32_t f0;
+};
+
+struct vk_op_rms_norm_gated_push_constants {
+    uint32_t nrows;
+    uint32_t dim;
+    float eps;
 };
 
 struct vk_op_pool2d_push_constants {
@@ -4882,6 +4911,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_im2col_rafa_f32_f16, "im2col_rafa_f32_f16", im2col_rafa_f32_f16_len, im2col_rafa_f32_f16_data, "main", 2, sizeof(vk_op_im2col_rafa_push_constants), {256, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_snake_1d_f32, "snake_1d_f32", snake_1d_f32_len, snake_1d_f32_data, "main", 3, sizeof(vk_op_snake_1d_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_snake_beta_f32, "snake_beta_f32", snake_beta_f32_len, snake_beta_f32_data, "main", 4, sizeof(vk_op_snake_beta_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_d2s_crop_add_f32, "d2s_crop_add_f32", d2s_crop_add_f32_len, d2s_crop_add_f32_data, "main", 4, sizeof(vk_op_d2s_crop_add_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_gated_f32, "rms_norm_gated_f32", rms_norm_gated_f32_len, rms_norm_gated_f32_data, "main", 4, sizeof(vk_op_rms_norm_gated_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_pool2d_f32, "pool2d_f32", pool2d_f32_len, pool2d_f32_data, "main", 2, sizeof(vk_op_pool2d_push_constants), {512, 1, 1}, {}, 1);
 
@@ -10081,6 +10113,21 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return ctx->device->pipeline_snake_1d_f32;
         }
         return nullptr;
+    case GGML_OP_SNAKE_BETA:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_snake_beta_f32;
+        }
+        return nullptr;
+    case GGML_OP_D2S_CROP_ADD:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_d2s_crop_add_f32;
+        }
+        return nullptr;
+    case GGML_OP_RMS_NORM_GATED:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_rms_norm_gated_f32;
+        }
+        return nullptr;
     case GGML_OP_POOL_2D:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_pool2d_f32;
@@ -10507,6 +10554,29 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_SNAKE_1D:
         {
             elements = {uint32_t(dst->ne[0]) * uint32_t(dst->ne[1]), 1, 1};
+        } break;
+    case GGML_OP_SNAKE_BETA:
+    case GGML_OP_D2S_CROP_ADD:
+        {
+            const uint32_t ne = static_cast<uint32_t>(ggml_nelements(dst));
+            if (ne > 262144) {
+                elements = { 512, 512, CEIL_DIV(ne, 262144) };
+            } else if (ne > 512) {
+                elements = { 512, CEIL_DIV(ne, 512), 1 };
+            } else {
+                elements = { ne, 1, 1 };
+            }
+        } break;
+    case GGML_OP_RMS_NORM_GATED:
+        {
+            const uint32_t nrows = static_cast<uint32_t>(ggml_nelements(dst) / dst->ne[0]);
+            if (nrows > 262144) {
+                elements = { 512, 512, CEIL_DIV(nrows, 262144) };
+            } else if (nrows > 512) {
+                elements = { 512, CEIL_DIV(nrows, 512), 1 };
+            } else {
+                elements = { nrows, 1, 1 };
+            }
         } break;
     case GGML_OP_POOL_2D:
         {
@@ -12333,6 +12403,41 @@ static void ggml_vk_snake_1d(ggml_backend_vk_context * ctx, vk_context& subctx, 
     ggml_vk_op_f32<vk_op_snake_1d_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SNAKE_1D, std::move(p));
 }
 
+static void ggml_vk_snake_beta(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
+    vk_op_snake_beta_push_constants p{};
+    p.ne = static_cast<uint32_t>(ggml_nelements(dst));
+    p.F  = static_cast<uint32_t>(src0->ne[0]);
+    ggml_vk_op_f32<vk_op_snake_beta_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_SNAKE_BETA, std::move(p));
+}
+
+static void ggml_vk_d2s_crop_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
+    const int32_t * op_p = reinterpret_cast<const int32_t *>(dst->op_params);
+    vk_op_d2s_crop_add_push_constants p{};
+    p.ne    = static_cast<uint32_t>(ggml_nelements(dst));
+    p.F_big = static_cast<uint32_t>(src0->ne[0]);
+    p.T_big = static_cast<uint32_t>(src0->ne[1]);
+    p.F_in  = static_cast<uint32_t>(src1->ne[0]);
+    p.T_in  = static_cast<uint32_t>(src1->ne[1]);
+    p.F_out = static_cast<uint32_t>(dst->ne[0]);
+    p.T_out = static_cast<uint32_t>(dst->ne[1]);
+    p.cout  = static_cast<uint32_t>(dst->ne[2]);
+    p.st    = static_cast<uint32_t>(op_p[0]);
+    p.sf    = static_cast<uint32_t>(op_p[1]);
+    p.t0    = static_cast<uint32_t>(op_p[2]);
+    p.f0    = static_cast<uint32_t>(op_p[3]);
+    ggml_vk_op_f32<vk_op_d2s_crop_add_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_D2S_CROP_ADD, std::move(p));
+}
+
+static void ggml_vk_rms_norm_gated(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    vk_op_rms_norm_gated_push_constants p{};
+    p.nrows = static_cast<uint32_t>(ggml_nelements(dst) / dst->ne[0]);
+    p.dim   = static_cast<uint32_t>(dst->ne[0]);
+    p.eps   = eps;
+    ggml_vk_op_f32<vk_op_rms_norm_gated_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_RMS_NORM_GATED, std::move(p));
+}
+
 static void ggml_vk_pool_2d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t op = static_cast<uint32_t>(dst->op_params[0]);
     const int32_t k1 = dst->op_params[1];
@@ -13790,6 +13895,18 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
     case GGML_OP_SNAKE_1D:
         ggml_vk_snake_1d(ctx, compute_ctx, src0, src1, node);
+
+        break;
+    case GGML_OP_SNAKE_BETA:
+        ggml_vk_snake_beta(ctx, compute_ctx, src0, src1, src2, node);
+
+        break;
+    case GGML_OP_D2S_CROP_ADD:
+        ggml_vk_d2s_crop_add(ctx, compute_ctx, src0, src1, src2, node);
+
+        break;
+    case GGML_OP_RMS_NORM_GATED:
+        ggml_vk_rms_norm_gated(ctx, compute_ctx, src0, src1, src2, node);
 
         break;
     case GGML_OP_POOL_2D:
@@ -16437,6 +16554,17 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SNAKE_1D:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+        case GGML_OP_SNAKE_BETA:
+        case GGML_OP_D2S_CROP_ADD:
+        case GGML_OP_RMS_NORM_GATED:
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op);
         case GGML_OP_CONV_2D:
         case GGML_OP_CONV_TRANSPOSE_2D:
             {

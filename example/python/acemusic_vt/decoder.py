@@ -134,64 +134,13 @@ def _conv2d(x4, kernel, bias=None, pad=1):
 
 
 def _snake(x, alpha, inv_beta):
-    """SnakeBeta: x + inv_beta * sin(x * alpha)^2 (folded alpha / inverse-beta)."""
-    y = vt.mul(x, alpha)
-    y = vt.sin(y)
-    y = vt.mul(vt.sqr(y), inv_beta)
-    return vt.add(x, y)
+    """Fused SnakeBeta: x + inv_beta * sin(x * alpha)^2 in one Vulkan pass."""
+    return vt.snake_beta(x, alpha, inv_beta)
 
 
 def _to4(x):
     c, t, f = x.shape[0], x.shape[1], x.shape[2]
     return vt.reshape(x, [1, c, t, f])
-
-
-def _upsample_nearest(x, st, sf, c, t, f):
-    """PT [C, T, F] -> PT [C, T*st, F*sf], nearest neighbour (each value repeated)."""
-    if sf > 1:
-        y = vt.reshape(x, [c, t, f, 1])       # ne=[1, F, T, C]
-        y = vt.repeat(y, [c, t, f, sf])       # ne=[sf, F, T, C]
-        x = vt.reshape(y, [c, t, f * sf])     # ne=[sf*F, T, C]
-    if st > 1:
-        y = vt.reshape(x, [c, t, 1, f * sf])  # ne=[F, 1, T, C]
-        y = vt.repeat(y, [c, t, st, f * sf])  # ne=[F, st, T, C]
-        x = vt.reshape(y, [c, t * st, f * sf])
-    return x
-
-
-def _depth_to_space(y, st, sf, cout):
-    """Interleave phase channels: PT [C_phases, T, F] -> PT [C, T*st_dim, F*sf_dim].
-
-    Channel index is ``freq_slot + sf * (time_slot + st * c)`` (as the release's
-    converter lays them out). Same arithmetic as the C++ ``audio_decoder_depth_to_space``.
-    """
-    c_all, t, f = y.shape[0], y.shape[1], y.shape[2]
-    if sf > 1:
-        rest = c_all // sf
-        # PT [rest, sf, T, F] (ne=[F, sf, T, rest]) -> PT [rest, T, F, sf] (ne=[sf, F, T, rest])
-        y = vt.reshape(y, [rest, sf, t, f])
-        y = vt.contiguous(vt.permute_pt(y, 0, 2, 3, 1))
-        y = vt.reshape(y, [rest, t, sf * f])
-        c_all, f = rest, f * sf
-    if st > 1:
-        rest = c_all // st
-        # PT [rest, st, T, F] (ne=[F, T, st, rest]) -> PT [rest, T, st, F] (ne=[F, st, T, rest])
-        y = vt.reshape(y, [rest, st, t, f])
-        y = vt.contiguous(vt.permute_pt(y, 0, 2, 1, 3))
-        y = vt.reshape(y, [rest, t * st, f])
-        c_all, t = rest, t * st
-    if c_all != cout:
-        raise RuntimeError("depth_to_space channel count mismatch")
-    return y
-
-
-def _crop3d(y, t_out, f_out, t0, f0):
-    """Crop PT [C, T_big, F_big] -> [C, t_out, f_out] at (t0, f0), made contiguous."""
-    c, t_big, f_big = y.shape[0], y.shape[1], y.shape[2]
-    if t_big == t_out and f_big == f_out:
-        return y
-    v = vt.view_3d(y, f_out, t_out, c, f_big * 4, t_big * f_big * 4, (t0 * f_big + f0) * 4)
-    return vt.contiguous(v)
 
 
 def _decoder_block(w, x, index, stride, cin, cout, t, f):
@@ -200,22 +149,16 @@ def _decoder_block(w, x, index, stride, cin, cout, t, f):
     alpha = w[f"{name}.alpha"]
     inv_beta = w[f"{name}.inverse_beta"]
 
-    # Shortcut: 1x1 projection, then nearest upsample.
+    # Shortcut 1x1 projection at input resolution; nearest upsample is fused into d2s_crop_add.
     s = _conv2d(_to4(x), w[f"{name}.shortcut.weight"], None, pad=0)
-    if st > 1 or sf > 1:
-        s = _upsample_nearest(s, st, sf, cout, t, f)
 
     h = _snake(x, alpha, inv_beta)
     h = _conv2d(_to4(h), w[f"{name}.conv1.weight"], w[f"{name}.conv1.bias"], pad=1)
     h = _snake(h, alpha, inv_beta)
     h = _conv2d(_to4(h), w[f"{name}.upsample.weight"], None, pad=1)
-    h = _depth_to_space(h, st, sf, cout) if (st > 1 or sf > 1) else h
     t0 = st // 2 if st > 1 else 0
     f0 = sf // 2 if sf > 1 else 0
-    h = _crop3d(h, t * st, f * sf, t0, f0)
-    h = vt.add(h, s)
-    h = vt.add(h, vt.reshape(w[f"{name}.bias"], [cout, 1, 1]))
-    return vt.contiguous(h)
+    return vt.d2s_crop_add(h, s, w[f"{name}.bias"], st, sf, t0, f0)
 
 
 def _bottleneck(w, x, t):
@@ -228,22 +171,19 @@ def _bottleneck(w, x, t):
     return vt.add(h, shortcut)
 
 
-def _decode_network(rt, device, w, latent, c0=128):
-    """Run the spectral decoder on a latent PT [T, 128]; returns (left, right) as
-    numpy arrays PT [4T, 2048] real/imag pairs: each is [2(channels re/im), 4T, 2048]."""
-    frames = latent.shape[0]
+def _build_decode_graph(rt, device, w, frames, c0=128):
+    """Build and statically allocate the spectral decoder graph for a fixed frame count."""
     g = vt.Graph(rt, device)
     g.enter()
     if os.environ.get("ACEMUSIC_DECODER_F32_ACC", "0").strip().lower() not in ("0", "false", "no", "off"):
         g.set_matmul_f32acc(True)
-    x = g.input([frames, 128], np.ascontiguousarray(latent, np.float32).tobytes())
+    x = g.input([frames, 128], bytes(frames * 128 * 4))
     z = _bottleneck(w, x, frames)                     # PT [T, 8192]
     # [T, 8192] (ne=[8192, T]) -> [C=1024, T, F=8]: ne=[8, T, 1024]
     z = vt.contiguous(vt.view_3d(z, 8, frames, 1024, 8192 * 4, 8 * 4, 0))
     # pre-split block: 1024 -> 2048 channels, stride (1, 1), input F = 8
     z = _decoder_block(w, z, 0, STRIDES[0], 8 * c0, 16 * c0, frames, 8)
     # split into the left and right stereo streams (first/second half of channels)
-    z = vt.contiguous(z)                              # PT [2048, T, 8]
     c_half = 8 * c0
     t, f = frames, 8
     nb_t = f * 4
@@ -262,11 +202,28 @@ def _decode_network(rt, device, w, latent, c0=128):
         y.mark_output()
         outs.append(y)
     g.exit()
-    result = []
-    for y in outs:
-        arr = np.frombuffer(y.to_bytes(), np.float32).reshape(y.shape)  # [2, 4T, 2048]
-        result.append(arr)
-    return result
+    g.alloc_static()
+    return {"g": g, "x": x, "outs": outs}
+
+
+def _decode_network(rt, device, w, latent, c0=128, graph_cache=None):
+    """Run the spectral decoder on a latent PT [T, 128]; returns (left, right) as
+    numpy arrays PT [2(re/im), 4T, 2048]."""
+    frames = latent.shape[0]
+    if graph_cache is not None:
+        entry = graph_cache.get(frames)
+        if entry is None:
+            if len(graph_cache) >= 2:
+                graph_cache.pop(next(iter(graph_cache)))
+            entry = graph_cache[frames] = _build_decode_graph(rt, device, w, frames, c0)
+    else:
+        entry = _build_decode_graph(rt, device, w, frames, c0)
+    entry["g"].set_input(entry["x"], np.ascontiguousarray(latent, np.float32).tobytes())
+    entry["g"].compute_static()
+    return [
+        np.frombuffer(y.to_bytes(), np.float32).reshape(y.shape).copy()
+        for y in entry["outs"]
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -343,11 +300,12 @@ class AudioDecoder:
         self.chunk = int(config.get("chunk_frames", 128))
         self.overlap = int(config.get("chunk_overlap", 32))
         self.samples_per_latent = int(config.get("samples_per_latent", 1920))
+        self._graph_cache = {}
 
     def _decode_chunk(self, latent):
         """latent: [frames, 128] float32 -> [frames*1920, 2] float32."""
         frames = latent.shape[0]
-        left, right = _decode_network(self.rt, self.device, self.w, latent, self.c0)
+        left, right = _decode_network(self.rt, self.device, self.w, latent, self.c0, self._graph_cache)
         spectrum = _chunk_stft([left, right])       # [2, 2049, 4*frames]
         wav = istft_center_true(spectrum, frames * self.samples_per_latent)  # [2, n]
         return np.ascontiguousarray(wav.T)          # [n, 2]
@@ -380,5 +338,6 @@ class AudioDecoder:
         return np.concatenate(pieces, axis=0)
 
     def close(self):
+        self._graph_cache.clear()
         self.w = None
         self.rt = None

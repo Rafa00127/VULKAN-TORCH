@@ -1929,6 +1929,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_snake_1d(params, tensor);
             } break;
+        case GGML_OP_SNAKE_BETA:
+            {
+                ggml_compute_forward_snake_beta(params, tensor);
+            } break;
+        case GGML_OP_D2S_CROP_ADD:
+            {
+                ggml_compute_forward_d2s_crop_add(params, tensor);
+            } break;
+        case GGML_OP_RMS_NORM_GATED:
+            {
+                ggml_compute_forward_rms_norm_gated(params, tensor);
+            } break;
         case GGML_OP_CONV_2D:
             {
                 ggml_compute_forward_conv_2d(params, tensor);
@@ -2361,6 +2373,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_IM2COL_3D:
         case GGML_OP_IM2COL_RAFA:
         case GGML_OP_SNAKE_1D:
+        case GGML_OP_SNAKE_BETA:
+        case GGML_OP_D2S_CROP_ADD:
+        case GGML_OP_RMS_NORM_GATED:
         case GGML_OP_CONV_2D:
         case GGML_OP_CONV_3D:
         case GGML_OP_CONV_2D_DW:

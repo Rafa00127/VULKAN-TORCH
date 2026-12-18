@@ -274,6 +274,7 @@ def _job_generate(w: ModelWorker, p: dict):
         language=p["language"], score=p["score"], sampling=p["sampling"], context=p["context"],
         steps=p["steps"], sampler=p["sampler"], verbose=False, manager=mgr, log_fn=log_fn,
         score_semitones=p["score_semitones"], score_octaves=p["score_octaves"],
+        plan_caption=p.get("plan_caption"), plan_caption_prompt=bool(p.get("plan_caption_prompt")),
         streaming=streaming,
         on_pcm=emit_pcm if streaming else None,
         on_progress=emit_progress if streaming else None,
@@ -448,6 +449,29 @@ class GenerateTab(QWidget):
         self.caption_edit = _mono_edit("描述歌曲风格、乐器、情绪、人声…（必填）", lines=3)
         v.addWidget(QLabel("Caption（必填，≤ 4096 字符与歌词合计）"))
         v.addWidget(self.caption_edit)
+        pc_row = QHBoxLayout()
+        pc_row.addWidget(QLabel("Plan Caption 覆盖（可选，防止 plan 改写发给 DiT 的描述）"))
+        pc_row.addStretch(1)
+        btn_copy_cap = QPushButton("复制主 Caption")
+        btn_copy_cap.setToolTip("把上面的主 Caption 填入此处，锁定不让 LM plan 阶段改写")
+        btn_copy_cap.clicked.connect(lambda: self.plan_caption_edit.setPlainText(self.caption_edit.toPlainText().strip()))
+        btn_clear_pc = QPushButton("清空")
+        btn_clear_pc.clicked.connect(lambda: self.plan_caption_edit.setPlainText(""))
+        pc_row.addWidget(btn_copy_cap)
+        pc_row.addWidget(btn_clear_pc)
+        v.addLayout(pc_row)
+        self.plan_caption_edit = _mono_edit(
+            "留空 = 使用 LM plan 改写后的 caption；填写后直接替换 plan 中的 caption（≤ 2048 字符）",
+            lines=2,
+        )
+        v.addWidget(self.plan_caption_edit)
+        self.plan_caption_prompt_check = QCheckBox("同步替换后续提示词中的主 Caption（plan_caption_prompt）")
+        self.plan_caption_prompt_check.setToolTip(
+            "勾选后，乐谱与音乐 token 阶段的提示词里也用 Plan Caption 替换主 Caption（官方 plan_caption_prompt）；需先填写 Plan Caption"
+        )
+        self.plan_caption_prompt_check.setEnabled(False)
+        self.plan_caption_edit.textChanged.connect(self._update_plan_caption_state)
+        v.addWidget(self.plan_caption_prompt_check)
         row = QHBoxLayout()
         row.addWidget(QLabel("歌词 Lyrics（可选）"))
         row.addStretch(1)
@@ -723,6 +747,12 @@ class GenerateTab(QWidget):
         self.char_label.setText(f"{n} / 4096 字符")
         self.char_label.setStyleSheet("color: #c0392b;" if n > 4096 else "")
 
+    def _update_plan_caption_state(self):
+        has_text = bool(self.plan_caption_edit.toPlainText().strip())
+        self.plan_caption_prompt_check.setEnabled(has_text)
+        if not has_text and self.plan_caption_prompt_check.isChecked():
+            self.plan_caption_prompt_check.setChecked(False)
+
     def _load_lyrics(self):
         path, _ = QFileDialog.getOpenFileName(self, "载入歌词文本", str(ROOT), "文本文件 (*.txt *.lrc);;所有文件 (*.*)")
         if path:
@@ -765,7 +795,7 @@ class GenerateTab(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def collect_params(self) -> dict | None:
-        from .lm import validate_sampling
+        from .lm import validate_plan_caption, validate_sampling
 
         caption = self.caption_edit.toPlainText().strip()
         lyrics = self.lyrics_edit.toPlainText()
@@ -774,6 +804,15 @@ class GenerateTab(QWidget):
             return None
         if len(caption) + len(lyrics) > 4096:
             QMessageBox.warning(self, "文本过长", "caption 与 lyrics 合计不能超过 4096 字符。")
+            return None
+        plan_caption_raw = self.plan_caption_edit.toPlainText().strip() or None
+        plan_caption_prompt_raw = bool(self.plan_caption_prompt_check.isChecked()) if plan_caption_raw else False
+        try:
+            plan_caption, plan_caption_prompt = validate_plan_caption(
+                plan_caption_raw, plan_caption_prompt_raw, lyrics
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Plan Caption 无效", str(exc))
             return None
         score_text = self.score_edit.toPlainText().strip() or None
         semis = self.semitones_spin.value()
@@ -801,6 +840,8 @@ class GenerateTab(QWidget):
         language = str(lang_data).strip().lower() or None
         return {
             "caption": caption,
+            "plan_caption": plan_caption,
+            "plan_caption_prompt": plan_caption_prompt,
             "lyrics": lyrics,
             "seed": int(self.seed_spin.value()),
             "duration": None if self.auto_duration.isChecked() else float(self.duration_spin.value()),

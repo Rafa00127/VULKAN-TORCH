@@ -587,6 +587,11 @@ extern "C" {
         // MUST RE-APPLY after every ggml bump.
         GGML_OP_AA_SNAKE_BETA,
 
+        // Fused ACE Music / Qwen3.5 ops
+        GGML_OP_SNAKE_BETA,
+        GGML_OP_D2S_CROP_ADD,
+        GGML_OP_RMS_NORM_GATED,
+
         GGML_OP_COUNT,
     };
 
@@ -2157,6 +2162,34 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
             struct ggml_tensor  * alpha);
+
+    // Fused SnakeBeta: y = x + inv_beta[ne0] * sin(x * alpha[ne0])^2
+    GGML_API struct ggml_tensor * ggml_snake_beta(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * alpha,
+            struct ggml_tensor  * inv_beta);
+
+    // Fused audio-decoder epilogue: depth_to_space + crop(t0, f0) + nearest_upsample(shortcut) + add + bias
+    // h: ne=[F_big, T_big, cout*st*sf], shortcut: ne=[F_in, T_in, cout], bias: ne=[cout]
+    // result: ne=[F_in*sf, T_in*st, cout]
+    GGML_API struct ggml_tensor * ggml_d2s_crop_add(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * shortcut,
+            struct ggml_tensor  * bias,
+            int                   st,
+            int                   sf,
+            int                   t0,
+            int                   f0);
+
+    // Fused Qwen3.5 RMSNormGated: rms_norm(x, eps) * weight * silu(z)
+    GGML_API struct ggml_tensor * ggml_rms_norm_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * z,
+            float                 eps);
 
     // a: [OC*IC, KD, KH, KW]
     // b: [N*IC, ID, IH, IW]

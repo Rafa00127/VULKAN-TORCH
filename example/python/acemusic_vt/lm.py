@@ -69,6 +69,86 @@ def validate_sampling(values=None):
 STEP_BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 24576)
 REPEAT_LIMIT = 16
 REPEAT_LIMIT_UNPENALIZED = 10 * contract.MUSIC_TOKEN_RATE_HZ
+REPEAT_RECOVERIES = 3
+
+
+def repeat_limit(music_sampling):
+    """The run of one id that stops a music stage with the given sampling settings."""
+    return REPEAT_LIMIT if music_sampling["penalty"] > 1 and music_sampling["window"] > 0 else REPEAT_LIMIT_UNPENALIZED
+
+
+def validate_plan_caption(plan_caption, plan_caption_prompt=False, lyrics=""):
+    """Normalize and validate plan_caption / plan_caption_prompt (matches acemusic/options.py)."""
+    if plan_caption_prompt is None:
+        plan_caption_prompt = False
+    if not isinstance(plan_caption_prompt, bool):
+        raise ValueError("plan_caption_prompt must be true or false")
+    normalized = " ".join(str(plan_caption or "").split())
+    if normalized:
+        if len(normalized) > 2048:
+            raise ValueError("plan_caption must fit 2048 characters")
+        if contract.usable_caption(normalized) is None:
+            raise ValueError("plan_caption must be a description, not a placeholder such as N/A")
+        if re.search(r"</?think>|<\|[^|]*\|>", normalized):
+            raise ValueError("plan_caption cannot contain model markers such as </think>")
+        if plan_caption_prompt:
+            contract.prepare_user_prompt(normalized, lyrics, strict=True)
+        return normalized, plan_caption_prompt
+    if plan_caption_prompt:
+        raise ValueError("plan_caption_prompt needs plan_caption")
+    return None, False
+
+
+class RepeatGuard:
+    """Hold back a music stage's trailing run of one id and trip if the run stalls.
+
+    Port of ``acemusic/lm/stages.py:RepeatGuard``: while the trailing run is held,
+    it is not added to ``state['music_tokens']`` or passed to ``on_music_token``, so
+    a tripped run leaves no rendered streaming audio past the rewind point.
+    """
+
+    def __init__(self, *, limit, first, last, emitted):
+        self.limit = int(limit)
+        self.first = int(first)
+        self.last = int(last)
+        self.emitted = int(emitted)
+        self.held = []
+        self.tripped = False
+
+    def push(self, token, state, on_music_token=None):
+        """Buffer one generated token; release any completed prior run."""
+        if self.tripped:
+            return
+        release = []
+        if self.held and token != self.held[-1]:
+            release = self.held
+            self.held = []
+        self.held.append(token)
+        if len(self.held) >= self.limit:
+            self.tripped = True
+        if release:
+            self._release(release, state, on_music_token)
+
+    def _release(self, ids, state, on_music_token=None):
+        self.emitted += len(ids)
+        codes = contract.raw_music_tokens_from_ids(
+            ids, music_token_id_offset=self.first, music_token_id_max=self.last
+        )
+        if codes:
+            state["music_tokens"].extend(codes)
+            if on_music_token is not None:
+                on_music_token(state)
+
+    def flush(self, state, on_music_token=None):
+        """Release held tokens when a stage finishes normally."""
+        if self.held:
+            held, self.held = self.held, []
+            self._release(held, state, on_music_token)
+
+    def rewind(self, state):
+        """Cut ``state['ids']`` back to the emitted cursor; return ``(token, run_len)``."""
+        del state["ids"][self.emitted:]
+        return self.held[-1], len(self.held)
 
 
 def _to_flash_heads(x):
@@ -370,12 +450,13 @@ class LMEngine:
         # device caches (allocate before any graph capture)
         hd = cfg.head_dim
         ctx = self.context
-        self.cache_mem = vt.Memory(device, (self.n_kv * 2 * ctx * cfg.kv_heads * hd * 4) + (256 << 20))
-        # KV: [n_kv slots, kv_heads, ctx, hd] F32  (ne=[hd, ctx, kvh, slots])
+        # KV cache stored in F16 (halves KV bandwidth & VRAM; flash_attn accumulates in F32)
+        self.cache_mem = vt.Memory(device, (self.n_kv * 2 * ctx * cfg.kv_heads * hd * 2) + (256 << 20))
+        # KV: [n_kv slots, kv_heads, ctx, hd] F16  (ne=[hd, ctx, kvh, slots])
         self.kv_k = self._cache_tensor("kv_k", [self.n_kv, cfg.kv_heads, ctx, hd],
-                                       np.zeros(self.n_kv * cfg.kv_heads * ctx * hd, np.float32))
+                                       np.zeros(self.n_kv * cfg.kv_heads * ctx * hd, np.float16), dtype=vt.F16)
         self.kv_v = self._cache_tensor("kv_v", [self.n_kv, cfg.kv_heads, ctx, hd],
-                                       np.zeros(self.n_kv * cfg.kv_heads * ctx * hd, np.float32))
+                                       np.zeros(self.n_kv * cfg.kv_heads * ctx * hd, np.float16), dtype=vt.F16)
         # GDN conv state: [n_gdn, K-1, conv_dim]; recurrent state [n_gdn, H, V, K] F32
         self.conv_state = self._cache_tensor("conv_state", [self.n_gdn, cfg.conv_k - 1, cfg.conv_dim],
                                              np.zeros(self.n_gdn * (cfg.conv_k - 1) * cfg.conv_dim, np.float32))
@@ -386,22 +467,21 @@ class LMEngine:
             table = load_initial_state(device, cfg.hidden, ctx)
             self.state_mem = vt.Memory(device, table.nbytes + 64)
             self.w.put_tensor("loop.initial_state", self.state_mem.tensor([ctx, cfg.hidden], table.tobytes()))
-        self.consts = Q.make_consts(device, cfg.chunk)
         # batches for the batched causal prefill, largest first: whole cfg.chunk chunks,
         # then 32- and 8-token chunks so at most 7 tokens fall back to the one-token step
         self.prefill_sizes = (cfg.chunk, 32, 8)
-        self.consts_by_size = {cfg.chunk: self.consts}
-        for size in self.prefill_sizes:
-            if size < cfg.chunk:
-                self.consts_by_size[size] = Q.make_consts(device, size)
 
         self.graphs = {}          # (bucket, head_kind) -> dict of graph + input handles
         self.prefill_graphs = {}  # (T, bucket, head_kind) -> dict of prefill graph
+        self._step_masks = {}     # bucket -> reusable float32 causal mask buffer
         self._zero_needed = True
         self._reset_entry = None
 
-    def _cache_tensor(self, name, shape, zeros):
-        t = self.cache_mem.tensor(shape, zeros.astype(np.float32).tobytes())
+    def _cache_tensor(self, name, shape, zeros, dtype=vt.F32):
+        if dtype == vt.F32:
+            t = self.cache_mem.tensor(shape, zeros.astype(np.float32).tobytes())
+        else:
+            t = self.cache_mem.tensor(shape, dtype, zeros.tobytes())
         self.w.put_tensor(name, t)
         return t
 
@@ -492,9 +572,7 @@ class LMEngine:
             x = vt.add(residual, h)
             residual = x
             h = Q.rmsnorm(x, w[lp + "post_attention_layernorm.weight"], cfg.eps)
-            h = vt.linear(Q.silu_mul(vt.linear(h, w[lp + "mlp.gate_proj.weight"]),
-                                     vt.linear(h, w[lp + "mlp.up_proj.weight"])),
-                          w[lp + "mlp.down_proj.weight"])
+            h = Q.mlp_block(w, lp, h)
             x = vt.add(residual, h)
         hn = Q.rmsnorm(x, w["norm.weight"], cfg.eps)
         if head_kind == "music":
@@ -519,14 +597,14 @@ class LMEngine:
         gate = vt.contiguous(vt.view_3d(qg, hd, heads, 1, 2 * hd * 4, q_stride * 4, hd * 4))
         q = Q.rmsnorm(q, w[lp + "self_attn.q_norm.weight"], cfg.eps)
         q = vt.rope(q, row, cfg.rotary_dim, 2, 0, cfg.rope_theta, 1.0, 0.0, 1.0, 32.0, 1.0)
-        k = vt.contiguous(vt.view_3d(kp, hd, kvh, 1, hd * 4, kvh * hd * 4, 0))
+        k = vt.view_3d(kp, hd, kvh, 1, hd * 4, kvh * hd * 4, 0)
         k = Q.rmsnorm(k, w[lp + "self_attn.k_norm.weight"], cfg.eps)
         k = vt.rope(k, row, cfg.rotary_dim, 2, 0, cfg.rope_theta, 1.0, 0.0, 1.0, 32.0, 1.0)
-        v = vt.contiguous(vt.view_3d(vp, hd, kvh, 1, hd * 4, kvh * hd * 4, 0))
+        v = vt.view_3d(vp, hd, kvh, 1, hd * 4, kvh * hd * 4, 0)
         kf_new = _to_flash_heads(k)                               # ne=[hd, 1, kvh]
         vf_new = _to_flash_heads(v)
-        # write this row into the cache slot
-        nb1, nb2, nb3 = hd * 4, ctx * hd * 4, kvh * ctx * hd * 4
+        # write this row into the F16 cache slot (set_rows converts F32 -> F16)
+        nb1, nb2, nb3 = hd * 2, ctx * hd * 2, kvh * ctx * hd * 2
         kdst = vt.view_3d(self.kv_k, hd, ctx, kvh, nb1, nb2, slot * nb3)
         vdst = vt.view_3d(self.kv_v, hd, ctx, kvh, nb1, nb2, slot * nb3)
         vt.set_rows(kdst, kf_new, row)
@@ -559,7 +637,7 @@ class LMEngine:
         v = vt.contiguous(vt.view_3d(vp, hd, T, kvh, kvh * hd * 4, hd * 4, 0))
         qf = vt.contiguous(q.transpose(0, 1))                     # PT [heads, T, hd]
         knew = vt.contiguous(k.transpose(0, 1))                   # PT [kvh, T, hd]
-        nb1, nb2, nb3 = hd * 4, ctx * hd * 4, kvh * ctx * hd * 4
+        nb1, nb2, nb3 = hd * 2, ctx * hd * 2, kvh * ctx * hd * 2
         vt.set_rows(vt.view_3d(self.kv_k, hd, ctx, kvh, nb1, nb2, slot * nb3), knew, pos)
         vt.set_rows(vt.view_3d(self.kv_v, hd, ctx, kvh, nb1, nb2, slot * nb3), v, pos)
         kf = vt.view_3d(self.kv_k, hd, bucket, kvh, nb1, nb2, slot * nb3)
@@ -575,11 +653,9 @@ class LMEngine:
         Inputs: ``ids`` i32 [T], ``pos`` i32 [T] (absolute rows = positions), ``mask``
         f32 [T, bucket] (host-built causal mask, cast to F16 here).  The GDN / KV state
         updates happen in the persistent cache tensors, exactly as in ``step``.
-        ``T`` must be one of ``prefill_sizes`` (it picks the GDN chunk constants).
         """
         cfg = self.cfg
         w = self.w
-        consts = self.consts_by_size[T]
         g = vt.Graph(self.rt, self.device)
         g.enter()
         Q.set_acc(g)
@@ -614,15 +690,13 @@ class LMEngine:
                 rec_v = vt.view_3d(self.rec_state, cfg.lin_k_dim, cfg.lin_v_dim, cfg.lin_v_heads,
                                    cfg.lin_k_dim * 4, cfg.lin_k_dim * cfg.lin_v_dim * 4,
                                    s * cfg.lin_v_heads * cfg.lin_v_dim * cfg.lin_k_dim * 4)
-                h = Q.gdn_chunk(w, lp, h, cfg, consts, conv_v, rec_v)
+                h = Q.gdn_chunk(w, lp, h, cfg, T, conv_v, rec_v)
             else:
                 h = self._attn_chunk(w, lp, h, cfg, pos, mask, self.kv_slots[visit], bucket, T)
             x = vt.add(residual, h)
             residual = x
             h = Q.rmsnorm(x, w[lp + "post_attention_layernorm.weight"], cfg.eps)
-            h = vt.linear(Q.silu_mul(vt.linear(h, w[lp + "mlp.gate_proj.weight"]),
-                                     vt.linear(h, w[lp + "mlp.up_proj.weight"])),
-                          w[lp + "mlp.down_proj.weight"])
+            h = Q.mlp_block(w, lp, h)
             x = vt.add(residual, h)
         hn = Q.rmsnorm(x, w["norm.weight"], cfg.eps)
         last = vt.contiguous(vt.view_2d(hn, cfg.hidden, 1, cfg.hidden * 4, (T - 1) * cfg.hidden * 4))
@@ -688,8 +762,11 @@ class LMEngine:
             ent = self.graphs[key] = self._build_step_graph(bucket, head_kind)
         ent["g"].set_input(ent["ids"], np.array([token_id], np.int32).tobytes())
         ent["g"].set_input(ent["row"], np.array([row], np.int32).tobytes())
-        m = np.full(bucket, -np.inf, np.float32)
+        m = self._step_masks.get(bucket)
+        if m is None:
+            m = self._step_masks[bucket] = np.empty(bucket, np.float32)
         m[:lk] = 0.0
+        m[lk:] = -np.inf
         ent["g"].set_input(ent["mask"], m.tobytes())
         ent["g"].compute_static()
         return np.frombuffer(ent["logits"].to_bytes(), np.float32).reshape(-1).copy()
@@ -741,17 +818,21 @@ class LMEngine:
     # ---- stages ----
     def run_stages(self, caption, lyrics, *, seed, abc=False, duration=None, max_duration=None,
                    bpm=None, keyscale=None, timesignature=None, language=None, score=None, sampling=None,
-                   score_semitones=0, score_octaves=0, on_music_token=None):
+                   score_semitones=0, score_octaves=0, plan_caption=None, plan_caption_prompt=False,
+                   on_music_token=None, log_fn=None):
         """Plan -> (optional ABC or given score) -> music tokens.
 
         Request controls follow the reference options: ``duration`` / ``max_duration`` (s),
         ``bpm`` / ``keyscale`` / ``timesignature`` / ``language`` are written into the plan
-        as given values, ``abc`` asks the model to write a score, ``score`` (ABC text) makes
-        the plan and then uses that score instead of the model-written one (a cover),
-        ``score_semitones`` / ``score_octaves`` transpose the score then move the vocal voice,
-        and ``sampling`` overrides any of the per-stage sampling fields.
+        as given values, ``plan_caption`` replaces the plan's caption (and with
+        ``plan_caption_prompt`` also replaces the caption in post-plan prompts), ``abc`` asks
+        the model to write a score, ``score`` (ABC text) makes the plan and then uses that
+        score instead of the model-written one (a cover), ``score_semitones`` /
+        ``score_octaves`` transpose the score then move the vocal voice, and ``sampling``
+        overrides any of the per-stage sampling fields.
         """
         sampling = validate_sampling(sampling)
+        plan_caption, plan_caption_prompt = validate_plan_caption(plan_caption, plan_caption_prompt, lyrics)
         maximum = contract.MAX_DURATION_SECONDS if max_duration is None else min(float(max_duration),
                                                                                 contract.MAX_DURATION_SECONDS)
         # a given score stands in for the model's own; its key/metre/tempo are given values too
@@ -780,7 +861,8 @@ class LMEngine:
 
         user = contract.prepare_user_prompt(caption, lyrics)
         chat = contract.build_chat_prompt(user + f"\n\n# Reference\nnone\nuse_abc: {str(abc).lower()}")
-        later_chat = chat
+        later_user = contract.prepare_user_prompt(plan_caption, lyrics) if (plan_caption_prompt and plan_caption) else user
+        later_chat = contract.build_chat_prompt(later_user + f"\n\n# Reference\nnone\nuse_abc: {str(abc).lower()}")
         state = {"prefix": self.tokenizer.encode(chat), "ids": [], "stage": "plan", "music_tokens": []}
         music_limit = contract.code_generation_budget(duration or maximum)
         given = {}
@@ -803,12 +885,37 @@ class LMEngine:
             if stage == "plan" and not state["ids"] and "bpm" in given:
                 state["ids"] = self.tokenizer.encode(f"<think>\nbpm: {given['bpm']}\n")
             limit = {"plan": 1024, "abc": 8192, "music": music_limit}[stage]
+            recoveries = state.get("repeat_recoveries", 0)
             seed_stage = contract.cot_retry_seed(seed, state.get("attempt", 0)) if stage == "plan" else \
-                seed + int(stage == "music") + state.get("repeat_recoveries", 0)
+                seed + int(stage == "music") + recoveries
+            guard = RepeatGuard(
+                limit=repeat_limit(sampling["music"]),
+                first=self.first,
+                last=self.last,
+                emitted=len(state["ids"]),
+            ) if stage == "music" else None
             reason, stop = self.sample_stage(
                 state, stage=stage, seed=seed_stage, limit=limit, sampling=sampling,
                 on_music_token=on_music_token if stage == "music" else None,
+                guard=guard,
             )
+            if guard is not None and guard.tripped:
+                token, count = guard.rewind(state)
+                message = (
+                    f"The language model wrote token {token} {count} times in a row after "
+                    f"{len(state['ids'])} music-stage tokens"
+                )
+                if recoveries >= REPEAT_RECOVERIES:
+                    raise RuntimeError(
+                        f"{message}, {recoveries + 1} times in this song. Restarting the music stage "
+                        "did not help; try another seed or sampling settings"
+                    )
+                state["repeat_recoveries"] = recoveries + 1
+                if log_fn is not None:
+                    log_fn(f"[lm] warning: {message}; continuing from before that run (retry {recoveries + 1}/{REPEAT_RECOVERIES})")
+                continue
+            if guard is not None:
+                guard.flush(state, on_music_token)
             if stage == "plan":
                 if stop == self.think_id and (not state["ids"] or state["ids"][-1] != self.think_id):
                     state["ids"].append(self.think_id)
@@ -823,6 +930,8 @@ class LMEngine:
                             raise ValueError("The model did not retain the requested plan fields")
                         state["ids"] = self.tokenizer.encode(forced)
                         continue
+                    if plan_caption:
+                        plan = contract.replace_cot_caption(plan, plan_caption)
                     meta = contract.parse_cot_metadata(plan)
                     if "duration" in given:
                         dur = contract.inferred_duration_seconds(meta, units_per_second=1)
@@ -847,7 +956,9 @@ class LMEngine:
                     "timesignature": meta.get("timesignature"),
                     "keyscale": meta.get("keyscale"),
                     "vocal_language": meta.get("language"),
-                    "caption_source": "cot" if meta.get("caption") else "user_input",
+                    "caption_source": (
+                        "given" if plan_caption else "cot" if meta.get("caption") else "user_input"
+                    ),
                 }
                 state.update(plan=plan, metadata=meta, condition=condition)
                 if score_text is not None:
@@ -871,8 +982,9 @@ class LMEngine:
                 if stop != "</abc>" or not score_out.endswith("</abc>"):
                     complete = completed_abc_prefix(score_out)
                     if not complete:
+                        without_abc = contract.build_chat_prompt(later_user + "\n\n# Reference\nnone\nuse_abc: false")
                         state.update(stage="music",
-                                     prefix=self.tokenizer.encode(later_chat + state["plan"] + "\n\n"), ids=[])
+                                     prefix=self.tokenizer.encode(without_abc + state["plan"] + "\n\n"), ids=[])
                         continue
                     score_out = complete + "\n</abc>"
                     state["ids"] = self.tokenizer.encode(score_out)
@@ -887,6 +999,8 @@ class LMEngine:
                                                           + "\n\n"),
                              ids=[])
             else:
+                if not state["music_tokens"]:
+                    raise ValueError("The language model emitted no music tokens")
                 break
         return {
             "music_tokens": state["music_tokens"],
@@ -894,13 +1008,17 @@ class LMEngine:
             "plan": state["plan"],
             "metadata": state["metadata"],
             "abc": state.get("abc"),
+            "repeat_recoveries": state.get("repeat_recoveries", 0),
         }
 
-    def sample_stage(self, state, *, stage, seed, limit, sampling, on_music_token=None):
+    def sample_stage(self, state, *, stage, seed, limit, sampling, on_music_token=None, guard=None):
         """Sample one stage into ``state['ids']`` / ``state['music_tokens']``.
 
-        ``on_music_token(state)`` is called after every appended music token so a
+        ``on_music_token(state)`` is called after every released music token so a
         streaming scheduler can render audio windows while the LM keeps writing.
+        When ``guard`` (:class:`RepeatGuard`) is supplied for the music stage,
+        trailing runs of one token id are held back until another token follows or
+        the stage ends; if the run hits ``guard.limit`` sampling stops immediately.
         """
         prefix = state["prefix"] + state["ids"]
         remaining = min(limit - len(state["ids"]), self.context - len(prefix))
@@ -921,11 +1039,16 @@ class LMEngine:
             history.append(token)
             state["ids"].append(token)
             if stage == "music":
-                codes = contract.raw_music_tokens_from_ids([token], music_token_id_offset=self.first,
-                                                           music_token_id_max=self.last)
-                state["music_tokens"].extend(codes)
-                if on_music_token is not None:
-                    on_music_token(state)
+                if guard is not None:
+                    guard.push(token, state, on_music_token)
+                    if guard.tripped:
+                        return "repeat", token
+                else:
+                    codes = contract.raw_music_tokens_from_ids([token], music_token_id_offset=self.first,
+                                                               music_token_id_max=self.last)
+                    state["music_tokens"].extend(codes)
+                    if on_music_token is not None:
+                        on_music_token(state)
                 if token in self.stops:
                     return "stop", token
             else:

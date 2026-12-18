@@ -587,4 +587,57 @@ Tensor clamp(const Tensor& a, float min_v, float max_v) {
     return Tensor(r, &g);
 }
 
+Tensor gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v,
+                       const Tensor& g_in, const Tensor& beta, const Tensor& state) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_gated_delta_net(g.ctx(), q.raw(), k.raw(), v.raw(),
+                                          g_in.raw(), beta.raw(), state.raw());
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor solve_tri(const Tensor& a, const Tensor& b) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_solve_tri(g.ctx(), a.raw(), b.raw(), true, true, false);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor l2_norm(const Tensor& a, float eps) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_l2_norm(g.ctx(), a.raw(), eps);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor swiglu_split(const Tensor& a, const Tensor& b) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_swiglu_split(g.ctx(), a.raw(), b.raw());
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor snake_beta(const Tensor& x, const Tensor& alpha, const Tensor& inv_beta) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_snake_beta(g.ctx(), x.raw(), alpha.raw(), inv_beta.raw());
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
+                    int st, int sf, int t0, int f0) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_d2s_crop_add(g.ctx(), h.raw(), shortcut.raw(), bias.raw(),
+                                       st, sf, t0, f0);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_rms_norm_gated(g.ctx(), x.raw(), weight.raw(), z.raw(), eps);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
 }  // namespace vt

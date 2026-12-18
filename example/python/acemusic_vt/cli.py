@@ -34,7 +34,7 @@ from ._paths import setup, LM_GGUF, DIT_GGUF, DECODER_GGUF
 from . import audio_output
 from .decoder import AudioDecoder
 from .dit import DiT
-from .lm import LMEngine, validate_sampling
+from .lm import LMEngine, validate_plan_caption, validate_sampling
 
 RATE = 48000
 FRAME_RATE = 25
@@ -68,7 +68,7 @@ def _stage_load(manager, kind, log, **options):
 def _build_song_streaming(manager, lm, log, t0, t_all, *, caption, lyrics, seed, abc,
                           duration, max_duration, bpm, keyscale, timesignature, language,
                           score, sampling, steps, sampler, score_semitones, score_octaves,
-                          on_pcm, on_progress, redo):
+                          plan_caption, plan_caption_prompt, on_pcm, on_progress, redo):
     """Streaming build: LM writes music tokens while DiT renders 768-frame windows."""
     from .streaming import StreamingSong
 
@@ -97,7 +97,8 @@ def _build_song_streaming(manager, lm, log, t0, t_all, *, caption, lyrics, seed,
             bpm=bpm, keyscale=keyscale, timesignature=timesignature, language=language,
             score=score, sampling=sampling,
             score_semitones=score_semitones, score_octaves=score_octaves,
-            on_music_token=on_music_token,
+            plan_caption=plan_caption, plan_caption_prompt=plan_caption_prompt,
+            on_music_token=on_music_token, log_fn=log,
         )
         music_tokens = result["music_tokens"]
         log("[lm] stages done in %.1fs: %d music tokens (%.1fs of audio)" % (
@@ -135,8 +136,8 @@ def build_song(caption, lyrics, *, seed=42, duration=None, max_duration=None, ab
                bpm=None, keyscale=None, timesignature=None, language=None, score=None, sampling=None,
                context=4096, steps=None, sampler="midpoint", verbose=True,
                lm_path=LM_GGUF, dit_path=DIT_GGUF, decoder_path=DECODER_GGUF,
-               score_semitones=0, score_octaves=0, manager=None, log_fn=None,
-               streaming=False, on_pcm=None, on_progress=None, redo=16):
+               score_semitones=0, score_octaves=0, plan_caption=None, plan_caption_prompt=False,
+               manager=None, log_fn=None, streaming=False, on_pcm=None, on_progress=None, redo=16):
     """Generate one song; returns (pcm [n,2] f32, info dict).
 
     ``manager`` (an optional :class:`acemusic_vt.models.ModelManager`) supplies the
@@ -164,6 +165,7 @@ def build_song(caption, lyrics, *, seed=42, duration=None, max_duration=None, ab
         if language and not re.fullmatch(r"[a-z]{2,3}", language):
             raise ValueError("language must be a code such as en or ko")
     sampling = validate_sampling(sampling) if sampling is not None else None
+    plan_caption, plan_caption_prompt = validate_plan_caption(plan_caption, plan_caption_prompt, lyrics)
     score_semitones = int(score_semitones or 0)
     score_octaves = int(score_octaves or 0)
     if (score_semitones or score_octaves) and not (str(score or "").strip() or abc):
@@ -192,12 +194,15 @@ def build_song(caption, lyrics, *, seed=42, duration=None, max_duration=None, ab
             keyscale=keyscale, timesignature=timesignature, language=language,
             score=score, sampling=sampling, steps=steps, sampler=sampler,
             score_semitones=score_semitones, score_octaves=score_octaves,
+            plan_caption=plan_caption, plan_caption_prompt=plan_caption_prompt,
             on_pcm=on_pcm, on_progress=on_progress, redo=redo,
         )
     result = lm.run_stages(caption, lyrics, seed=seed, abc=abc, duration=duration, max_duration=max_duration,
                            bpm=bpm, keyscale=keyscale, timesignature=timesignature, language=language,
                            score=score, sampling=sampling,
-                           score_semitones=score_semitones, score_octaves=score_octaves)
+                           score_semitones=score_semitones, score_octaves=score_octaves,
+                           plan_caption=plan_caption, plan_caption_prompt=plan_caption_prompt,
+                           log_fn=log)
     music_tokens = result["music_tokens"]
     log("[lm] stages done in %.1fs: %d music tokens (%.1fs of audio)" % (
         time.time() - t0, len(music_tokens), len(music_tokens) / FRAME_RATE))
@@ -233,6 +238,10 @@ def build_song(caption, lyrics, *, seed=42, duration=None, max_duration=None, ab
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--caption", required=True)
+    parser.add_argument("--plan-caption", default=None,
+                        help="replace the model's plan caption (drives score, music tokens, and DiT)")
+    parser.add_argument("--plan-caption-prompt", action="store_true",
+                        help="also replace the user caption in post-plan prompts with --plan-caption")
     parser.add_argument("--lyrics", default="")
     parser.add_argument("--lyrics-file", type=Path)
     parser.add_argument("--duration", type=float, default=None, help="seconds; model decides when omitted")
@@ -272,6 +281,7 @@ def main(argv=None):
         language=args.language, score=score, sampling=sampling, context=args.context,
         steps=args.steps, sampler=args.sampler, verbose=not args.quiet,
         score_semitones=args.score_semitones, score_octaves=args.score_octaves,
+        plan_caption=args.plan_caption, plan_caption_prompt=args.plan_caption_prompt,
         streaming=args.streaming,
     )
     gain = audio_output.write_wav(pcm, args.out)
