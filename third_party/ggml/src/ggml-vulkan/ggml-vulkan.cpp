@@ -3547,6 +3547,35 @@ static void ggml_vk_load_shaders(vk_device& device) {
         m_align =  64;
         s_align =  32;
 
+        // tuning override: VT_VK_MM_TILE_{L,S,M}="BLOCK,BM,BN,BK,WM,WN,WMITER,TM,TN,TK,WARP"
+        auto override_tile = [](const char * name, std::vector<uint32_t> & tile) {
+            const char * e = getenv(name);
+            if (e == nullptr) {
+                return;
+            }
+            std::vector<uint32_t> v;
+            const char * q = e;
+            while (*q != 0) {
+                char * end = nullptr;
+                v.push_back((uint32_t) strtoul(q, &end, 10));
+                if (end == q) {
+                    return;
+                }
+                q = end;
+                if (*q == ',') {
+                    q++;
+                } else if (*q != 0) {
+                    return;
+                }
+            }
+            if (v.size() == tile.size()) {
+                tile = v;
+            }
+        };
+        override_tile("VT_VK_MM_TILE_L", l_warptile);
+        override_tile("VT_VK_MM_TILE_M", m_warptile);
+        override_tile("VT_VK_MM_TILE_S", s_warptile);
+
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
             // Disable medium and large matrix multiplication if not enough shared memory is available

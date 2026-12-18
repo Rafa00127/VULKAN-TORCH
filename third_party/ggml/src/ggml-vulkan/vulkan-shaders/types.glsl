@@ -10,6 +10,7 @@
 #if defined(DATA_A_F32)
 #define QUANT_K 1
 #define QUANT_R 1
+#define A_TYPEV4 vec4
 
 #if LOAD_VEC_A == 4
 #define A_TYPE vec4
@@ -23,6 +24,7 @@
 #if defined(DATA_A_F16)
 #define QUANT_K 1
 #define QUANT_R 1
+#define A_TYPEV4 f16vec4
 
 #if LOAD_VEC_A == 4
 #define A_TYPE f16vec4
@@ -36,6 +38,7 @@
 #if defined(DATA_A_BF16)
 #define QUANT_K 1
 #define QUANT_R 1
+#define A_TYPEV4 u16vec4
 
 #if LOAD_VEC_A == 4
 #define A_TYPE u16vec4

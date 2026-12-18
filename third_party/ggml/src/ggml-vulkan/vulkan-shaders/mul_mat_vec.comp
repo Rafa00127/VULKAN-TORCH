@@ -83,6 +83,25 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     }
 }
 
+#if defined(DATA_A_F16) || defined(DATA_A_F32)
+// Aligned fast path: 4 K elements per thread per iteration, one 8-byte vector load
+// from A (data_a_v4) and one 16-byte vector load from B (data_b_v4), accumulated with
+// a single dot product.  Requires every 4-element group to be 4-element aligned and
+// the K dimension to be a whole number of (4 * BLOCK_SIZE) tiles, so no bounds checks.
+void iter_aligned(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row,
+                  const uint num_rows, const uint tid, const uint col) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const vec4 b = vec4(data_b_v4[(j * p.batch_stride_b + b_offset + col) / 4]);
+        uint ibi = first_row * p.ncols;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const vec4 v = vec4(data_a_v4[(a_offset + ibi + col) / 4]);
+            ibi += p.ncols;
+            temp[j][n] += dot(v, b);
+        }
+    }
+}
+#endif
+
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint tid = gl_LocalInvocationID.x;
 
@@ -97,6 +116,29 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
             temp[j][i] = FLOAT_TYPE(0);
         }
     }
+
+#if defined(DATA_A_F16) || defined(DATA_A_F32)
+    const bool aligned_fast =
+        p.ncols % (4 * BLOCK_SIZE) == 0 && (BLOCK_SIZE % 4) == 0 &&
+        p.batch_stride_b % 4 == 0 && a_offset % 4 == 0 && b_offset % 4 == 0 &&
+        p.stride_a % 4 == 0;
+    if (aligned_fast) {
+        const uint num_fast = p.ncols / (4 * BLOCK_SIZE);
+        uint i = 0;
+        while (i + 4 <= num_fast) {
+            [[unroll]] for (uint k = 0; k < 4; ++k) {
+                iter_aligned(temp, first_row, num_rows, tid, ((i + k) * BLOCK_SIZE + tid) * 4);
+            }
+            i += 4;
+        }
+        while (i < num_fast) {
+            iter_aligned(temp, first_row, num_rows, tid, (i * BLOCK_SIZE + tid) * 4);
+            i++;
+        }
+        reduce_result(temp, d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
 
     uint num_iters = p.ncols / (K_PER_ITER * BLOCK_SIZE);
     if (num_iters * K_PER_ITER * BLOCK_SIZE + K_PER_ITER*tid < p.ncols) {
