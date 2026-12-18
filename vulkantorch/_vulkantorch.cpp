@@ -253,7 +253,6 @@ PYBIND11_MODULE(_vulkantorch, m) {
     }, py::arg("x"), py::arg("K"), py::arg("s0"), py::arg("p0"), py::arg("d0"));
     m.def("gated_delta_net", &gated_delta_net, py::arg("q"), py::arg("k"), py::arg("v"),
           py::arg("g"), py::arg("beta"), py::arg("state"));
-    m.def("solve_tri", &solve_tri, py::arg("a"), py::arg("b"));
     m.def("l2_norm", &l2_norm, py::arg("a"), py::arg("eps") = 1e-6f);
     m.def("swiglu_split", &swiglu_split, py::arg("a"), py::arg("b"));
     m.def("snake_beta", &snake_beta, py::arg("x"), py::arg("alpha"), py::arg("inv_beta"));

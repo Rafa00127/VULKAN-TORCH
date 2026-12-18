@@ -476,6 +476,7 @@ class LMEngine:
         self._step_masks = {}     # bucket -> reusable float32 causal mask buffer
         self._zero_needed = True
         self._reset_entry = None
+        self._zero_cache = None   # device zeros copied into the caches by reset_caches
 
     def _cache_tensor(self, name, shape, zeros, dtype=vt.F32):
         if dtype == vt.F32:
@@ -486,38 +487,51 @@ class LMEngine:
         return t
 
     # ---- cache reset ----
+    def _cache_zeros(self):
+        """Device-resident zero tensors for ``reset_caches`` (allocated once).
+
+        Copying zeros that already live on the device keeps every stage reset a pure
+        device-to-device copy.  The earlier reset graph took the zeros as F32 graph
+        inputs (twice the F16 KV size) and re-uploaded them on every replay, which
+        cost ~55 ms per stage at context 16384; this costs < 1 ms.
+        """
+        if self._zero_cache is None:
+            cfg = self.cfg
+            kv_shape = [self.n_kv, cfg.kv_heads, self.context, cfg.head_dim]
+            rec_shape = [self.n_gdn, cfg.lin_v_heads, cfg.lin_v_dim, cfg.lin_k_dim]
+            conv_shape = [self.n_gdn, cfg.conv_k - 1, cfg.conv_dim]
+            n_kv = int(np.prod(kv_shape))
+            n_rec = int(np.prod(rec_shape))
+            n_conv = int(np.prod(conv_shape))
+            mem = vt.Memory(self.device, (n_kv + n_rec) * 2 + n_conv * 4 + 3 * 64)
+            z_kv = mem.tensor(kv_shape, vt.F16, bytes(n_kv * 2))
+            z_rec = mem.tensor(rec_shape, vt.F16, bytes(n_rec * 2))   # F16 zero casts to an F32 zero
+            z_conv = mem.tensor(conv_shape, vt.F32, bytes(n_conv * 4))
+            self._zero_cache = (mem, z_kv, z_rec, z_conv)
+        return self._zero_cache
+
     def reset_caches(self):
         """Zero the GDN states and the KV caches before a stage.
 
-        The copy graph must actually run: building it and dropping the Graph
-        leaves the recurrent/conv states untouched, which made consecutive
-        LM stages (plan -> abc -> music and repeated generations) inherit the
-        previous stage's GDN state. One small static graph is allocated once
-        and replayed before every stage.
+        One small static copy graph is allocated once and replayed before every stage;
+        the source zeros are device-resident, so the replay uploads nothing.
 
         The KV caches are zeroed as well.  Masked KV rows are ignored by
         flash_attn, except the row right at the causal boundary, which the
         Vulkan kernel still folds in at the ~1e-4 logit level: with stale rows
         from an earlier stage or an earlier run, the same seed sampled a
         different (equally valid) token stream on the second run.  Zeroing the
-        whole cache costs one 2x67 MB copy per stage and makes every stage (and
-        the batched prefill vs the one-token path) reproduce bit-for-bit.
+        whole cache makes every stage -- and repeated runs with the same seed --
+        reproduce bit-for-bit.
         """
         if self._reset_entry is None:
-            conv = np.zeros(self.conv_state.shape, np.float32)
-            rec = np.zeros(self.rec_state.shape, np.float32)
-            kvk = np.zeros(self.kv_k.shape, np.float32)
-            kvv = np.zeros(self.kv_v.shape, np.float32)
+            _, z_kv, z_rec, z_conv = self._cache_zeros()
             g = vt.Graph(self.rt, self.device)
             g.enter()
-            conv_in = g.input(list(conv.shape), conv.tobytes())
-            rec_in = g.input(list(rec.shape), rec.tobytes())
-            kvk_in = g.input(list(kvk.shape), kvk.tobytes())
-            kvv_in = g.input(list(kvv.shape), kvv.tobytes())
-            vt.cpy(conv_in, self.conv_state)
-            vt.cpy(rec_in, self.rec_state)
-            vt.cpy(kvk_in, self.kv_k)
-            vt.cpy(kvv_in, self.kv_v)
+            vt.cpy(z_kv, self.kv_k)
+            vt.cpy(z_kv, self.kv_v)
+            vt.cpy(z_rec, self.rec_state)
+            vt.cpy(z_conv, self.conv_state)
             g.exit()
             g.alloc_static()
             self._reset_entry = g
@@ -1069,4 +1083,6 @@ class LMEngine:
     def close(self):
         self.graphs.clear()
         self.prefill_graphs.clear()
+        self._reset_entry = None
+        self._zero_cache = None
         self.w = None

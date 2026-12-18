@@ -596,13 +596,6 @@ Tensor gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v,
     return Tensor(r, &g);
 }
 
-Tensor solve_tri(const Tensor& a, const Tensor& b) {
-    Graph& g = cur();
-    ggml_tensor* r = ggml_solve_tri(g.ctx(), a.raw(), b.raw(), true, true, false);
-    g.add(r);
-    return Tensor(r, &g);
-}
-
 Tensor l2_norm(const Tensor& a, float eps) {
     Graph& g = cur();
     ggml_tensor* r = ggml_l2_norm(g.ctx(), a.raw(), eps);

@@ -42,7 +42,7 @@ anything that must be exact.
   (≈3 min with a cover score); 16384 ≈ 10 min (duration is capped at 600 s). Values between buckets round up
   to 4096/8192/16384 (e.g. 12288 runs as 16384). For a 4–5 minute song (with a score / long lyrics) set
   **LM Context = 16384**. Changing context reloads the LM on
-  the next generation; a larger context also grows the KV cache (16384 uses ~0.6 GB more VRAM than 8192).
+  the next generation; a larger context also grows the KV cache (stored F16: 16384 uses ~0.3 GB more VRAM than 8192).
 
 ## Writing the caption
 

@@ -77,6 +77,8 @@ python -m acemusic_vt.cli ^
 | `--score FILE` | — | 按给定 ABC 乐谱生成（翻唱）：先写 plan，再用这份乐谱代替模型自己写的；乐谱里的 K/M/Q 会作为给定的调性/拍号/速度 |
 | `--score-semitones N` | 0 | 整谱移调半音（−12..12）：调号、所有声部与和弦一起移动，拼写自动适配新调 |
 | `--score-octaves N` | 0 | 人声声部移动八度（−2..2）：只移动人声（按 `V: Vocal/voice` 或第一条旋律），调性与伴奏不变 |
+| `--plan-caption TEXT` | 空（不覆盖） | 替换 plan 里的 caption（≤2048 字符）：时长/速度/调性/语言仍按模型或参数，描述文字锁定，用于乐谱、音乐 token 与 DiT 条件 |
+| `--plan-caption-prompt` | 关 | 乐谱/音乐 token 阶段的提示词里也用 `--plan-caption` 替换主 caption（官方 `plan_caption_prompt`，需先给 `--plan-caption`） |
 | `--sampler` | `midpoint` | DiT 流匹配求解器：`midpoint`（官方默认）/ `ab3` / `euler` / `euler16` / `euler50` |
 | `--steps` | 按求解器 | 求解区间数：midpoint 16 → 32 次前向；ab3 15 → 16 次前向；euler 16 |
 | `--sampling JSON` | 官方默认 | 分阶段 LM 采样覆盖，如 `'{"music": {"temperature": 0.9, "top_k": 50}}'`（范围：temperature 0.05–2，top_k 1–1000，top_p 0.01–1，penalty 1–2，window 0–100） |
@@ -150,7 +152,8 @@ python -m acemusic_vt.gui
 
 四个页签：
 
-- **生成歌曲**：全部生成参数（caption、歌词/文件、duration/自动、max-duration、bpm、keyscale、timesignature、
+- **生成歌曲**：全部生成参数（caption、**Plan Caption 覆盖**（可选，锁定 plan 改写后的描述；旁边「复制主 Caption」
+  「清空」+「同步替换后续提示词」）、歌词/文件、duration/自动、max-duration、bpm、keyscale、timesignature、
   language、seed、abc、score 文件/编辑框、`移调`半音与人声八度及预览、sampler、steps、context、分阶段采样 JSON、
   输出 WAV），右侧实时日志与 plan/乐谱预览。生成完成后显示 plan/ABC/元数据，可打开输出文件夹。
   - **流式输出（边生成边播放）**：默认开启（需要 QtMultimedia）。LM 写出首窗 768 帧（30.72 s）音乐 token 后
@@ -199,16 +202,19 @@ ABC/MIDI/LAB 导出。
 ## 5. 已知范围与验证
 
 - **生成**：整曲 + **官方同款流式窗口输出**（GUI 默认开、CLI 用 `--streaming`）；官方未移植：retake（从某帧重写）、
-  `plan_caption`、LoRA、DSpark 草稿、并发队列、官方 HTTP/桌面服务（此处提供 CLI + 本 GUI）。
-  采样用 numpy PCG64，分布一致但同 seed 不保证与官方逐 token 相同（logits 对官方 float32 参考 ~6e-5）。
+  LoRA、DSpark 草稿、并发队列、官方 HTTP/桌面服务（此处提供 CLI + 本 GUI）。
+  采样用 numpy PCG64，分布一致但同 seed 不保证与官方逐 token 相同（LM logits 对官方 float32 参考 rel ~3e-5
+  （prefill）/ ~1e-4（单步））；同 seed 也不保证与更早版本（`7a17931` 及以前）逐 token 相同。
+- **重复 token 保护**：音乐阶段若连续写出同一个 token（采样有 penalty 时 16 次、无 penalty 时 250 次），
+  会自动退回到这段之前、换 seed 续写（官方 `RepeatGuard`，每首歌最多 3 次，日志有一条 warning）。
 - **流式显存**：流式期间 LM + DiT + 解码器同时驻留（权重约 10 GiB）。实测 RX 7900 XTX（含桌面等约 3.5 GiB
-  基线）整卡独占显存峰值 **~17.9 GiB**（40 s 短视频与 35 s 长歌词测试一致，LM 上下文 8192）；
-  上下文调大会线性增加 KV 缓存（16384 比 8192 多约 0.6 GB），24 GB 卡可跑；显存吃紧请关流式或降上下文。
-- **流式耗时**：DiT 768 帧窗口约 5 s（短提示）/ 8.8 s（长歌词）、解码约 2.5 s，与 LM 后续 token 重叠。
+  基线）整卡独占显存峰值 **~18 GiB**（35 s 长歌词流式测试，LM 上下文 8192）；
+  上下文调大会线性增加 KV 缓存（KV 存 F16：16384 比 8192 多约 0.3 GB），24 GB 卡可跑；显存吃紧请关流式或降上下文。
+- **流式耗时**：DiT 768 帧窗口约 2.5–2.8 s（短提示）/ 4.4 s（长歌词）、解码约 1.9 s，与 LM 后续 token 重叠。
   LM 前缀 prefill 为批量因果块（128 token/块，余数 32/8 块，<8 token 走单 token）：1000 token 前缀约 0.34 s
-  （原逐 token 约 10 s）。35 s 长歌词测试首声 ~30 s、总计 ~39 s；40 s 短提示首声 ~25 s、总计 ~33 s；
-  10 s 单窗 ~17 s。
-- 生成相对官方 float32 参考的误差：LM logits ~6e-5、DiT 速度 ~1e-3、文本塔 ~7e-4、解码器 PCM ~1e-3
+  （原逐 token 约 10 s）。35 s 长歌词测试首窗 ~23 s、总计 ~28.5 s；40 s 短提示首声 ~21 s、总计 ~26 s；
+  10 s 单窗 ~16 s。
+- 生成相对官方 float32 参考的误差：LM logits rel 3e-5（prefill）~1e-4（单步）、DiT 速度 ~1e-3、文本塔 ~7e-4、解码器 PCM ~1e-3
   （官方 BF16 参考自身有 ~1% 量化噪声）。
 - **SheetSage2**：mel 1e-8、下采样 4e-4、编码器记忆 6e-3、解码器 logits 3e-4；单窗结果与官方逐字节一致
   （见上）；多窗差异见第 2 节说明。渲染（`render_audio`/`render_score`）未移植。
@@ -219,10 +225,10 @@ ABC/MIDI/LAB 导出。
 
 | 任务 | 耗时 |
 |---|---|
-| 生成 10 s / 30 s / 156 s | ~20 s / ~32 s / ~88 s（非常驻模式，含各阶段加载） |
+| 生成 10 s / 30 s / 156 s | ~18 s / ~32 s / ~88 s（非常驻模式，含各阶段加载） |
 | SheetSage2 载入 + 10 s 音频扒谱（CLI） | 1.5–2.3 s + ~1.5 s 推理，总 ~3.7 s（官方 CPU 参考 ~18 s） |
 | SheetSage2 312 s 音频（2 窗） | ~11.6 s |
-| 生成 10 s（流式，单末窗） | ~17 s（LM 阶段 6 s + 加载 DiT/解码器 3.8 s + 渲染 3.5 s） |
-| 生成 40 s（流式 2 窗，短提示） | 首段音频 ~25 s 出现，总 ~33 s（窗 1：768 帧 DiT 5.0 s + 解码 2.5 s） |
-| 生成 35 s（流式 2 窗，长歌词） | 首窗 ~30 s（窗 1：DiT 8.8 s + 解码 2.5 s），总 ~39 s（LM 阶段 28 s，含 19 s 窗口渲染） |
+| 生成 10 s（流式，单末窗） | ~16 s（LM 阶段 6 s + 加载 DiT/解码器 4.8 s + 单窗渲染/解码，与 LM 尾部重叠） |
+| 生成 40 s（流式 2 窗，短提示） | 首段音频 ~21 s 出现，总 ~26 s（窗 1：768 帧 DiT 2.8 s + 解码 1.9 s） |
+| 生成 35 s（流式 2 窗，长歌词） | 首窗 ~23 s（窗 1：DiT 4.4 s + 解码 1.9 s），总 ~28.5 s（LM 阶段 21 s，含窗渲染） |
 | GUI 常驻模式下的重复生成 | 省去每阶段权重加载（LM 2.9 s、DiT 3.6 s、解码器 0.4 s）；流式还需 DiT/解码器与 LM 同驻 |

@@ -12,10 +12,11 @@ Pipeline for one song:
   -> flow-match ODE (AB3, 16 forwards) on the 128-channel latent
   -> audio decoder (decoder.py) -> 48 kHz stereo.
 
-The ggml graph node budget (16384) is smaller than a whole-song forward needs, so the
-backbone is split into layer groups, each one an allocated-once graph replayed with
-kernels from the PyTorch reference (``compute_static``); the host carries the hidden
-state between groups.
+Every full-sequence GDN layer runs on the native ``ggml_gated_delta_net`` op, so the
+whole 24-layer backbone of one flow step fits in a single allocated-once static graph
+(``compute_static``): the ODE-invariant projections (prompt/lyric/source/mask/time/music
+embeddings) are computed once per window into device memory and only the latent value and
+timestep are host inputs.
 """
 import hashlib
 import json
@@ -33,34 +34,7 @@ from .weights import DeviceWeights, SafeTensors, load_pre_f16, load_gguf_weights
 
 WINDOW_FRAMES = 768
 CONTEXT_FRAMES = 256
-CHUNK = 128                   # GDN chunk size used by every full-sequence tower
 FRAME_RATE = 25
-
-B1 = 4
-B2 = 2
-
-
-def _groups(layers, T, budget=13000):
-    """Split layers into consecutive groups whose node count fits one ggml graph (16384).
-
-    Calibrated against a vt-op counter: one chunked GDN layer costs
-    ``Nc * (8 * log2(C) + 84) + 50`` nodes, an attention layer ~60.
-    """
-    per_gdn = _gdn_nodes(T)
-    groups, start, nodes = [], 0, 0
-    for i, lt in enumerate(layers):
-        n = per_gdn if lt == "linear_attention" else 60
-        if nodes + n > budget and i > start:
-            groups.append((start, i))
-            start, nodes = i, 0
-        nodes += n
-    groups.append((start, len(layers)))
-    return groups
-
-
-def _gdn_nodes(T, C=CHUNK):
-    nc = (T + C - 1) // C
-    return nc * (8 * int(math.ceil(math.log2(C))) + 84) + 50
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +56,7 @@ def _cfg_text_tower(spec):
         partial_rotary=float(rope.get("partial_rotary_factor", spec.get("partial_rotary_factor", 0.25))),
         lin_k_heads=int(spec.get("linear_num_key_heads", 16)), lin_v_heads=int(spec.get("linear_num_value_heads", 16)),
         lin_k_dim=int(spec.get("linear_key_head_dim", 128)), lin_v_dim=int(spec.get("linear_value_head_dim", 128)),
-        conv_k=int(spec.get("linear_conv_kernel_dim", 4)), chunk=CHUNK,
+        conv_k=int(spec.get("linear_conv_kernel_dim", 4)),
     )
 
 
@@ -355,7 +329,14 @@ class _Tower:
                     h = Q.mlp_block(w, lp, h)
                     x = vt.add(residual, h)
                 else:
-                    x = Q.layer_seq(w, p, li, x, cfg, pos, mask, T, zero_state)
+                    residual = x
+                    h = Q.rmsnorm(x, w[lp + "input_layernorm.weight"], cfg.eps)
+                    h = Q.attn_seq(w, lp, h, cfg, pos, mask, T)
+                    x = vt.add(residual, h)
+                    residual = x
+                    h = Q.rmsnorm(x, w[lp + "post_attention_layernorm.weight"], cfg.eps)
+                    h = Q.mlp_block(w, lp, h)
+                    x = vt.add(residual, h)
                 continue
             # refiner layer (18..23): mixer, refiner read on the audio rows, residual, MLP
             residual = x

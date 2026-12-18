@@ -6,17 +6,19 @@ PyTorch reference runs):
 
 * zero-centred RMSNorm (the stored weight has 1 added on load),
 * gated full attention (``q_proj`` writes ``[query | gate]`` per head, ``attn * sigmoid(gate)``),
-* GDN (GatedDeltaNet) linear-attention layers: depthwise causal conv -> gated delta rule ->
-  RMSNormGated.  Full sequences use the chunked WY form with a Newton triangular inverse
-  (validated to 4e-7 against ``torch_chunk_gated_delta_rule``); a single decode token uses
-  the plain recurrence against a persistent float32 state.
+* GDN (GatedDeltaNet) linear-attention layers: depthwise causal conv -> L2-normalized
+  q/k -> ``ggml_gated_delta_net`` (native Vulkan op, unit-l2 + internal 1/sqrt(K) scale) ->
+  ``ggml_rms_norm_gated``.  Prefill chunks and single decode tokens share one code path
+  (``_gdn_core``); the conv window and the recurrent state live in device caches.
+  The op keeps the state as ``S_v x S_v`` per head, so it needs ``lin_k_dim == lin_v_dim``
+  and ``lin_k_heads == lin_v_heads`` (true for this Qwen3.5 config; checked in ``_gdn_core``).
 * partial half-split RoPE over the first 64 of 256 head dims (ggml rope mode 2).
 
 Tensor shapes are PyTorch order.  Per-head batched linear algebra uses the convention
 ``[H, rows, cols]``; helpers document each result's index order.
 """
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -49,7 +51,7 @@ class Cfg:
     lin_k_dim: int = 128
     lin_v_dim: int = 128
     conv_k: int = 4
-    chunk: int = 64
+    chunk: int = 128         # LM batched-prefill chunk size (tokens per prefill graph)
 
     @property
     def rotary_dim(self):
@@ -68,47 +70,6 @@ class Cfg:
         return 2 * self.key_dim + self.value_dim
 
 
-@dataclass
-class Consts:
-    """Small constant matrices shared by every graph (created once, device resident)."""
-    chunk: int
-    eye: object = None
-    lcum: object = None
-    mask_le: object = None
-    mask_lt: object = None
-    block_masks: list = field(default_factory=list)
-    mem: object = None
-    device: object = None
-
-
-def make_consts(device, chunk=64):
-    c = Consts(chunk=chunk, device=device)
-    eye = np.eye(chunk, dtype=np.float32)
-    lcum = np.tril(np.ones((chunk, chunk), dtype=np.float32))          # rows t, cols j: 1 if j<=t
-    mask_le = lcum.copy()
-    mask_lt = np.tril(np.ones((chunk, chunk), dtype=np.float32), -1)
-    # lower-left sub-block selectors for the hierarchical (block-doubling) triangular inverse
-    idx = np.arange(chunk)
-    blocks = []
-    b = 1
-    while b < chunk:
-        grp = idx // (2 * b)
-        sel_r = ((idx // b) % 2 == 1)
-        sel_c = ((idx // b) % 2 == 0)
-        m = ((grp[:, None] == grp[None, :]) & sel_r[:, None] & sel_c[None, :]).astype(np.float32)
-        blocks.append((b, m))
-        b *= 2
-    arrays = [eye, lcum, mask_le, mask_lt] + [m for _, m in blocks]
-    total = sum(a.nbytes for a in arrays) + 4096
-    c.mem = vt.Memory(device, total)
-    c.eye = c.mem.tensor([chunk, chunk], eye.tobytes())
-    c.lcum = c.mem.tensor([chunk, chunk], lcum.tobytes())
-    c.mask_le = c.mem.tensor([chunk, chunk], mask_le.tobytes())
-    c.mask_lt = c.mem.tensor([chunk, chunk], mask_lt.tobytes())
-    c.block_masks = [(b, c.mem.tensor([chunk, chunk], m.tobytes())) for b, m in blocks]
-    return c
-
-
 # ---------------------------------------------------------------------------
 # elementwise / norms
 # ---------------------------------------------------------------------------
@@ -124,10 +85,6 @@ def softplus_t(x):
 def rmsnorm(x, weight, eps):
     """weight is the zero-centred checkpoint weight plus one (folded on load)."""
     return vt.mul(vt.rms_norm(x, eps), weight)
-
-
-def silu_mul(gate, up):
-    return vt.swiglu_split(gate, up)
 
 
 def mlp_block(w, lp, h):
@@ -162,15 +119,6 @@ def mm_nn(A, B):
     """A [H,M,K], B [H,K,N] -> R [H,M,N] = A @ B."""
     Bt = vt.contiguous(B.transpose(1, 2))  # [H,N,K]
     return mm_nt(A, Bt)
-
-
-def outer_h(a_col, b_col):
-    """a_col [H,M,1], b_col [H,N,1] -> R [H,N,M] with R[h,n,m] = a[h,m]*b[h,n].
-
-    Note the result dims are (N, M) — the natural layout for the GDN state [H,V,K]
-    fed with a = key [H,K,1] and b = delta [H,V,1].
-    """
-    return vt.mul_mat(a_col, b_col)
 
 
 # ---------------------------------------------------------------------------
@@ -233,18 +181,6 @@ def attn_seq(w, p, x, cfg, pos, mask, T, return_query=False):
 # GDN recurrence
 # ---------------------------------------------------------------------------
 
-def _slice_rows2(x, start, count, total_rows):
-    """PT [rows, cols] -> rows [start, start+count) as a contiguous [count, cols]."""
-    v = vt.view_2d(x, x.shape[1], count, x.shape[1] * 4, start * x.shape[1] * 4)
-    return vt.contiguous(v)
-
-
-def _l2norm_heads(x, K, scale):
-    """x: PT [..., K] -> l2-normalised (eps 1e-6) and scaled by ``scale``."""
-    y = vt.l2_norm(x, 1e-6)
-    return y if scale == 1.0 else vt.scale(y, scale)
-
-
 def make_zero_gdn_state(device, cfg):
     """Device-resident zero state [H, V, K] F32 for full-sequence GDN."""
     shape = [cfg.lin_v_heads, cfg.lin_v_dim, cfg.lin_k_dim]
@@ -288,6 +224,10 @@ def _gdn_core(w, p, mixed_in, z, bproj, aproj, cfg, T, state_in, *, write_state_
     kd, vd = cfg.key_dim, cfg.value_dim
     conv_dim = cfg.conv_dim
     eps = cfg.eps
+    if K != V or cfg.lin_k_heads != H:
+        raise ValueError(
+            "ggml_gated_delta_net needs square per-head state (lin_k_dim == lin_v_dim) and "
+            f"equal key/value head counts; got K={K} V={V} k_heads={cfg.lin_k_heads} v_heads={H}")
 
     # Slice q/k/v directly in PT [T, H, D] (ggml ne=[D, H, T]) — zero transpose.
     q_raw = vt.view_3d(mixed_in, K, H, T, K * 4, conv_dim * 4, 0)
@@ -340,9 +280,9 @@ def gdn_seq(w, p, x, cfg, zero_state, T, return_query=False):
     return _gdn_core(w, p, mixed, z, bproj, aproj, cfg, T, zero_state, return_query=return_query)
 
 
-def gdn_chunk(w, p, x, cfg, consts, conv_state_view, rec_state_view):
-    """One chunk (C tokens) of a GDN visit against persistent conv & recurrent states."""
-    C = consts.chunk if hasattr(consts, "chunk") else int(consts)
+def gdn_chunk(w, p, x, cfg, T, conv_state_view, rec_state_view):
+    """One prefill chunk of ``T`` tokens of a GDN visit against persistent conv & recurrent states."""
+    C = int(T)
     conv_dim = cfg.conv_dim
     kk = cfg.conv_k
 
@@ -373,33 +313,3 @@ def gdn_step(w, p, x, cfg, conv_state_view, rec_state_view):
     vt.cpy(lastk, conv_state_view)
 
     return _gdn_core(w, p, mixed_out, z, bproj, aproj, cfg, 1, rec_state_view, write_state_dst=rec_state_view)
-
-
-# ---------------------------------------------------------------------------
-# layer / block
-# ---------------------------------------------------------------------------
-
-def layer_seq(w, p, li, x, cfg, pos, mask, T, gdn_state, reverse_gdn=False, rev_ids=None):
-    """One physical Qwen3.5 decoder layer over a full sequence.
-
-    ``reverse_gdn``: DiT backbone runs odd GDN layers in reverse scan order via
-    ``vt.get_rows(h, rev_ids)`` (O(T*H) gather instead of an O(T^2*H) matmul).
-    """
-    ltype = cfg.layer_types[li]
-    lp = f"{p}layers.{li}."
-    residual = x
-    h = rmsnorm(x, w[lp + "input_layernorm.weight"], cfg.eps)
-    if ltype == "linear_attention":
-        if reverse_gdn:
-            h_rev = vt.get_rows(h, rev_ids)
-            h = gdn_seq(w, lp, h_rev, cfg, gdn_state, T)
-            h = vt.get_rows(h, rev_ids)
-        else:
-            h = gdn_seq(w, lp, h, cfg, gdn_state, T)
-    else:
-        h = attn_seq(w, lp, h, cfg, pos, mask, T)
-    x = vt.add(residual, h)
-    residual = x
-    h = rmsnorm(x, w[lp + "post_attention_layernorm.weight"], cfg.eps)
-    h = mlp_block(w, lp, h)
-    return vt.add(residual, h)

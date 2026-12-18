@@ -146,7 +146,6 @@ Tensor clamp(const Tensor& a, float min_v, float max_v);
 // Existing ggml ops exposed for Qwen3.5 / GDN / ACE Music
 Tensor gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v,
                        const Tensor& g, const Tensor& beta, const Tensor& state);
-Tensor solve_tri(const Tensor& a, const Tensor& b);
 Tensor l2_norm(const Tensor& a, float eps = 1e-6f);
 Tensor swiglu_split(const Tensor& a, const Tensor& b);
 
