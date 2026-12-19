@@ -96,43 +96,57 @@ Tensor flash_attn(const Tensor& q, const Tensor& k, const Tensor& v, const Tenso
                   float scale, float max_bias, float logit_softcap);
 
 // Custom ops from this ggml fork (conv / activations)
-// conv1d: im2col_rafa + reshape + matmul. Chosen over ggml_conv_1d (that path is
-//   ~4x slower and uses a different layout). x:[T, Cin], w:[Cout, Cin, K] -> [T_out, Cout].
-Tensor conv1d(const Tensor& x, const Tensor& w, int stride, int pad, int dilation);
+// conv1d: DEFAULT native fused GGML_OP_CONV_1D (Vulkan cm1 shader conv1d.comp,
+//   or CPU direct loop) in this API's time-major PT [T, Cin] layout.
+//   x:[T, Cin], w:[Cout, Cin, K] -> [T_out, Cout]. The old im2col_rafa + mul_mat
+//   composition is LEGACY fallback only (CUDA/HIP, non-cm1 Vulkan, VT_VK_NO_CONV1D=1).
+Tensor conv1d(const Tensor& x, const Tensor& w, int stride, int pad, int dilation,
+              int groups = 1);
 // depthwise conv1d (stock ggml_conv_1d_dw, groups == Cin). x: PT [T, C];
 //   w: PT [C, 1, K] -> PT [T_out, C] (same layout as conv1d).
 Tensor conv1d_dw(const Tensor& x, const Tensor& w, int stride, int pad, int dilation);
-// conv2d (stock ggml_conv_2d). a (kernel): PT [OC, IC, KH, KW]; b (data): PT
-//   [N, IC, IH, IW] -> PT [N, OC, OH, OW].
+// conv2d: routed to the native fused GGML_OP_CONV_2D kernel (ggml_conv_2d_direct,
+//   implicit GEMM in conv2d_mm.comp / cm1 coopmat) instead of the old ggml_conv_2d
+//   im2col + mul_mat composite. Measured 22/22 shapes faster (1.23-6.81x, 55-62 TFLOPS
+//   at large sizes vs 7-37), and no im2col tensor is allocated. a (kernel): PT
+//   [OC, IC, KH, KW]; b (data): PT [N, IC, IH, IW] -> PT [N, OC, OH, OW].
 Tensor conv2d(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0, int d1);
-// conv2d via ggml_conv_2d_direct: one fused GGML_OP_CONV_2D node (implicit GEMM inside
-// the backend) instead of the im2col -> reshape -> matmul composite. Nothing materialises
-// the KH*KW*IC * OH*OW im2col tensor, so unlike conv2d it cannot fall off the fast path
-// on a per-buffer size limit. Same args, same output as conv2d for N == 1.
-// ggml.h calls this "not available in all backends" -- CPU and Vulkan both support it here.
+// Alias of conv2d (which now always uses the fused native kernel). Kept because
+// existing callers (ocr_vt, manga_vt, acemusic_vt) name it explicitly.
 Tensor conv2d_direct(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0,
                      int d1);
-// conv2d with the output width split into ``n_tiles`` chunks so each chunk's im2col
-// intermediate stays small (ggml_conv_2d materialises KH*KW*IC * OH*OW_tile). Exact
-// same result as conv2d. ``n_tiles <= 0`` picks a count to keep each im2col under
-// ~1.2 GiB. Use for large-kernel convs at high resolution, where the whole im2col
-// would exceed the backend's per-buffer limit (e.g. Vulkan's 2 GiB).
+// Legacy name from the im2col era, when the output width had to be split so the
+// materialised im2col tensor stayed under the backend's 2 GiB per-buffer limit. conv2d
+// is now fused and allocates no im2col, so this is an alias of conv2d and ``n_tiles``
+// is ignored. Signature kept for API/ABI compatibility.
 Tensor conv2d_tiled(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0,
                     int d1, int n_tiles = 0);
-// conv_transpose_1d via w_perm + matmul + col2im_1d. w_perm is the pre-permuted
-//   weight [K*OC, IC] (see convert_model: t.reshape(IC, K*OC).T). x:[T, Cin] ->
-//   PT [OC, T_out]. The hand-written ggml_conv_transpose_1d op is numerically
-//   wrong here and is not exposed.
+// conv_transpose_1d: DEFAULT native fused polyphase cm1 kernel on Vulkan
+//   (conv_transpose_1d.comp, polyphase phases across grid.x), with model weight
+//   w_perm [K*OC, IC] (pre-permuted). x:[T, Cin] -> PT [OC, T_out]. The old
+//   mul_mat + col2im_1d composition is LEGACY fallback only (CPU/HIP/non-cm1
+//   Vulkan / VT_VK_NO_CT1D=1); the hand-written ggml_conv_transpose_1d op is
+//   numerically wrong here and is not exposed.
 Tensor conv_transpose_1d(const Tensor& x, const Tensor& w_perm, int stride, int oc);
+// LEGACY utility: the original 1D im2col shader (im2col_rafa.comp). Not used by
+//   the default conv1d route anymore (native GGML_OP_CONV_1D); kept for explicit
+//   callers (e.g. Higgs DAC tail single-output conv) and legacy fallback.
 Tensor im2col_rafa(const Tensor& x, int K, int s0, int p0, int d0, ggml_type dst_type);
 Tensor snake_1d(const Tensor& x, const Tensor& alpha);
+// LEGACY utility: scatter [K*OC, T] -> [T_out, OC]; only used by the legacy
+//   conv_transpose_1d fallback (CPU/HIP/non-cm1 Vulkan / VT_VK_NO_CT1D=1).
 Tensor col2im_1d(const Tensor& col, int s0, int oc, int p0);
 
 // depthwise conv2d (stock ggml_conv_2d_dw, groups == C). a (kernel): PT [C, 1, KH, KW];
 //   b (data): PT [N, C, IH, IW] -> PT [N, C, OH, OW].
 Tensor conv2d_dw(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0, int d1);
-// conv_transpose_2d (stock ggml_conv_transpose_2d_p0; no padding, single stride).
+// conv_transpose_2d (no padding, single stride).
 //   a (kernel): PT [IC, OC, KH, KW]; b (data): PT [N, IC, IH, IW] -> PT [N, OC, OH, OW].
+//   On Vulkan cm1 GPUs the backend transparently lowers GGML_OP_CONV_TRANSPOSE_2D to
+//   the polyphase kernels (conv_transpose_2d.comp general, conv_transpose_2d_ks.comp
+//   when KH==KW==stride): phase decomposition removes the s^2 masked-out MACs of the
+//   stock output-space implicit GEMM; measured 28/28 shapes faster (geomean 2.3x,
+//   OCR DB-head conv_final 0.64 -> 0.032 ms). Other backends keep ggml's stock code.
 Tensor conv_transpose_2d(const Tensor& a, const Tensor& b, int stride);
 // 2D pooling. op: 0 = max, 1 = avg. a: PT [N, C, IH, IW] -> PT [N, C, OH, OW].
 Tensor pool_2d(const Tensor& a, int op, int k0, int k1, int s0, int s1, float p0, float p1);

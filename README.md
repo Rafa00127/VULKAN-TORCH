@@ -184,6 +184,12 @@ c#和py使用同一个 C++ 核，只有绑定层不同。
 
 c++版higgstts在本项目中就不重复造轮子了，直接用[这个项目](https://github.com/Rafa00127/HiggsTTS.cpp)，都为同一个ggml-vulkan后端，c++版没开图缓存，因为实测对于此情形，图缓存对c++版而言区别不太大，不过用图缓存来对比不开图缓存的c++版还是有一点点小小的不公平。
 
+**卷积算子路由**：`conv1d` / `conv2d` / `conv_transpose_1d` / `conv_transpose_2d`
+默认都走原生(native)融合 kernel（Vulkan cm1；conv1d 在 CPU 上也有直接实现）。
+旧的 im2col / col2im 组合路径（`im2col_rafa + mul_mat`、`ggml_conv_2d` im2col、
+`mul_mat + col2im_1d`、旧输出空间 `TRANSPOSE` conv2d_mm）仅作为**历史遗留回退**保留，
+默认不再使用；细节见 `docs/native_conv_routing.md`。
+
 **单算子**（ms）：
 
 | | C++ | C# | Python |

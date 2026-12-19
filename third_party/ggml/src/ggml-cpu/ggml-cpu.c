@@ -1941,6 +1941,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_rms_norm_gated(params, tensor);
             } break;
+        case GGML_OP_CONV_1D:
+            {
+                ggml_compute_forward_conv_1d(params, tensor);
+            } break;
         case GGML_OP_CONV_2D:
             {
                 ggml_compute_forward_conv_2d(params, tensor);
@@ -2373,6 +2377,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_IM2COL_3D:
         case GGML_OP_IM2COL_RAFA:
         case GGML_OP_SNAKE_1D:
+        case GGML_OP_CONV_1D:
         case GGML_OP_SNAKE_BETA:
         case GGML_OP_D2S_CROP_ADD:
         case GGML_OP_RMS_NORM_GATED:
@@ -2916,6 +2921,9 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_COL2IM_1D:
                     // no work buffer needed — gather-only kernel
+                    break;
+                case GGML_OP_CONV_1D:
+                    // no work buffer needed — direct convolution
                     break;
                 case GGML_OP_CONV_2D:
                 case GGML_OP_CONV_3D:

@@ -8,10 +8,14 @@ layout (binding = 0) readonly buffer A {float data_a[];};
 layout (binding = 0) readonly buffer A4 {vec4 data_a4[];};
 layout (binding = 1) writeonly buffer D {float data_d[];};
 layout (binding = 1) writeonly buffer D4 {vec4 data_d4[];};
+layout (binding = 2) readonly buffer B {float data_b[];};
+layout (binding = 2) readonly buffer B4 {vec4 data_b4[];};
 
 layout (push_constant) uniform parameter {
     uint ne;
     uint k_num;
+    uint m;         // rows of the matmul output (bias index = flat_idx % m)
+    uint has_bias;  // 1 = add bias[row] epilogue (fused MUL_MAT + ADD)
 } p;
 
 void main() {
@@ -23,12 +27,18 @@ void main() {
     }
 
     // Check if all four components are in bounds and aligned,
-    // then use vector loads
-    if (idx + 3 < p.ne && (p.ne % 4) == 0) {
+    // then use vector loads (with a fused bias the row must not cross the 4-lane group)
+    const bool vec_ok = (idx + 3 < p.ne) && (p.ne % 4) == 0 &&
+                        (p.has_bias == 0 || (p.m % 4) == 0);
+    if (vec_ok) {
         vec4 result = vec4(0.0f);
 
         [[unroll]] for (uint i = 0; i < p.k_num; i++) {
             result += data_a4[(i * p.ne + idx) / 4];
+        }
+
+        if (p.has_bias != 0) {
+            result += data_b4[(idx % p.m) / 4];
         }
 
         data_d4[idx / 4] = result;
@@ -39,6 +49,10 @@ void main() {
 
                 [[unroll]] for (uint i = 0; i < p.k_num; i++) {
                     result += data_a[i * p.ne + idx + j];
+                }
+
+                if (p.has_bias != 0) {
+                    result += data_b[(idx + j) % p.m];
                 }
 
                 data_d[idx + j] = result;

@@ -738,11 +738,15 @@ void process_shaders() {
 
     // Norms
     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("norm_f32_affine", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"NORM_AFFINE", "1"}}));
     string_to_spv("group_norm_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("rms_norm_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("rms_norm_f32_128", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"BLOCK_SIZE", "128"}}));
     string_to_spv("rms_norm_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("rms_norm_mul_rope_f32_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"ROPE_D_TYPE", "float"}, {"RMS_NORM_ROPE_FUSION", "1"}}));
     string_to_spv("rms_norm_mul_rope_f32_f16", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"ROPE_D_TYPE", "float16_t"}, {"RMS_NORM_ROPE_FUSION", "1"}}));
+    string_to_spv("rms_norm_mul_rope_f32_f32_128", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"ROPE_D_TYPE", "float"}, {"RMS_NORM_ROPE_FUSION", "1"}, {"BLOCK_SIZE", "128"}}));
+    string_to_spv("rms_norm_mul_rope_f32_f16_128", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"ROPE_D_TYPE", "float16_t"}, {"RMS_NORM_ROPE_FUSION", "1"}, {"BLOCK_SIZE", "128"}}));
     string_to_spv("rms_norm_back_f32", "rms_norm_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("l2_norm_f32", "l2_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 
@@ -763,6 +767,7 @@ void process_shaders() {
 
     string_to_spv("cpy_transpose_16", "copy_transpose.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("cpy_transpose_32", "copy_transpose.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
+    string_to_spv("copy_block", "copy_block.comp", {});
 
     for (std::string t : {"q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
         string_to_spv("cpy_f32_" + t, "copy_to_quant.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
@@ -977,11 +982,44 @@ void process_shaders() {
     string_to_spv("conv_transpose_1d_f32", "conv_transpose_1d.comp",
                   {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
                   true, true, false);
+    // ConvTranspose2d polyphase cm1 kernel (p=0, single stride): F32 or F16 kernel,
+    // F32 input/output. coopmat=true -> _cm1 symbol suffix (cm1-only pipelines).
+    string_to_spv("conv_transpose_2d_pp_f32", "conv_transpose_2d.comp",
+                  {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
+                  true, true, false);
+    string_to_spv("conv_transpose_2d_pp_f16_f32", "conv_transpose_2d.comp",
+                  {{"A_TYPE", "float16_t"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
+                  true, true, false);
+    // ConvTranspose2d kernel==stride fast path: expanded M = OC*S*S rows,
+    // one GEMM shared by all S*S phases (coalesced weight loads, single input pass).
+    string_to_spv("conv_transpose_2d_ks_f32", "conv_transpose_2d_ks.comp",
+                  {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
+                  true, true, false);
+    string_to_spv("conv_transpose_2d_ks_f16_f32", "conv_transpose_2d_ks.comp",
+                  {{"A_TYPE", "float16_t"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
+                  true, true, false);
+    // Native fused Conv1d (GGML_OP_CONV_1D): [Cout,Cin,K] x [T,Cin] -> [T_out,Cout].
+    string_to_spv("conv1d_f32", "conv1d.comp",
+                  {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
+                  true, true, false);
+    string_to_spv("conv1d_f16_f32", "conv1d.comp",
+                  {{"A_TYPE", "float16_t"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}},
+                  true, true, false);
+    // Split-K variants (small grids): same kernel, each workgroup only reduces a
+    // slice of the input-channel blocks and writes an fp32 partial to
+    // [split_k, OC*T_out] (bias is added in the split-k reduce kernel).
+    string_to_spv("conv1d_splitk_f32", "conv1d.comp",
+                  {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"SPLIT_K", "1"}},
+                  true, true, false);
+    string_to_spv("conv1d_splitk_f16_f32", "conv1d.comp",
+                  {{"A_TYPE", "float16_t"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"SPLIT_K", "1"}},
+                  true, true, false);
 
     string_to_spv("im2col_rafa_f32", "im2col_rafa.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("im2col_rafa_f32_f16", "im2col_rafa.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
 
     string_to_spv("snake_1d_f32", "snake_1d.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
+    string_to_spv("snake_1d_tm_f32", "snake_1d.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"SNAKE_1D_TM", "1"}});
     string_to_spv("snake_beta_f32", "snake_beta.comp", {});
     string_to_spv("d2s_crop_add_f32", "d2s_crop_add.comp", {});
     string_to_spv("rms_norm_gated_f32", "rms_norm_gated.comp", {});
@@ -1026,6 +1064,13 @@ void process_shaders() {
                     auto cm1_defines = defines;
                     cm1_defines["COOPMAT"] = "1";
                     string_to_spv(name, "conv2d_mm.comp", cm1_defines, true, true, false);
+                    if (!transpose) {
+                        // split-K along CRS (small grids): writes fp32 partials
+                        // [split, K*NPQ]; reduced by mul_mat_split_k_reduce.
+                        auto sk_defines = cm1_defines;
+                        sk_defines["SPLIT_K"] = "1";
+                        string_to_spv(name + "_splitk", "conv2d_mm.comp", sk_defines, true, true, false);
+                    }
                 }
 #endif
             }

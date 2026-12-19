@@ -52,13 +52,10 @@ public static class DacDecoder
         // output: snake -> conv2 (k7, Cout=1) -> waveform. No final tanh: the Higgs
         // tokenizer deliberately drops DAC's ("DAC in HiggsAudioV2Tokenizer ... removes the
         // final nn.Tanh activation function"), so these weights emit the waveform directly.
-        // The [1,32,7] weight loses its leading 1 under ggml, so do the single-output conv
-        // as im2col + matmul — via Linear so the weight is src0 (an F16 src1 is rejected by
-        // both CUDA and CPU). With Cout==1, the swap's transposed result reads back the same.
+        // Native fused Conv1d (Cout=1, K=7): reads x directly, no 224*T im2col buffer.
         x = Ops.Snake1d(x, w["codec.ac_dec.snake1.alpha"]);
-        var im = Ops.Im2colRafa(x, 7, 1, 3, 1);
-        var w2d = Ops.Reshape(w["codec.ac_dec.conv2.weight"], new long[] { 1, 32 * 7 });
-        x = Ops.Add(Ops.Linear(im, w2d), w["codec.ac_dec.conv2.bias"]);
+        x = Ops.Add(Ops.Conv1d(x, w["codec.ac_dec.conv2.weight"], 1, 3, 1),
+                    w["codec.ac_dec.conv2.bias"]);
 
         var outT = Ops.Contiguous(x).MarkOutput();
         var pcm = outT.ToFloats(g);

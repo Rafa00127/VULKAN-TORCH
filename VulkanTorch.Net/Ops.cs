@@ -73,6 +73,9 @@ public static class Ops
 
     public static Tensor Conv1d(Tensor x, Tensor w, int stride = 1, int pad = 0, int dilation = 1)
         => new(Native.vt_conv1d(x.Handle, w.Handle, stride, pad, dilation));
+    /// <summary>Grouped conv1d: w PT [Cout, Cin/groups, K], x PT [T, Cin] -> PT [T_out, Cout].</summary>
+    public static Tensor Conv1dGroups(Tensor x, Tensor w, int stride, int pad, int dilation, int groups)
+        => new(Native.vt_conv1d_groups(x.Handle, w.Handle, stride, pad, dilation, groups));
     public static Tensor Conv1dDw(Tensor x, Tensor w, int stride = 1, int pad = 0, int dilation = 1)
         => new(Native.vt_conv1d_dw(x.Handle, w.Handle, stride, pad, dilation));
     public static Tensor Conv2dDw(Tensor a, Tensor b, int s0 = 1, int s1 = 1, int p0 = 0, int p1 = 0,

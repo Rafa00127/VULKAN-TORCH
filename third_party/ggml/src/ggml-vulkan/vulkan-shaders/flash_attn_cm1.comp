@@ -246,18 +246,30 @@ void main() {
         // K * Q^T -> S^T: Bc x HSK_pad * HSK_pad x Br -> Bc x Br
         // Bc split across workgroup (four subgroups), loop over HSK in chunks of 16: 16 x 16 * 16 x 16 -> 16 x 16
         // This is written transposed in order to allow for N being 8 if implementations need it
+        // A Bc-row block that is entirely in bounds can be loaded directly from global memory
+        // even when KV is not a multiple of Bc (i.e. the "aligned" shader variant is off):
+        // only the tail block needs the bounds-checked staging path. Before this, any KV
+        // that was not a multiple of Bc staged every block through kvsh (2 barriers per
+        // 16-column chunk of K, and a full preload of V), which cost ~40% on prefill.
+        // For the aligned variant (!KV_bounds_check is a spec-constant test) the extra
+        // runtime guards are skipped so the hot path stays identical to before.
+        const bool k_block_full = !KV_bounds_check || (j + 1) * Bc <= KV;
+        const bool k_direct_base = SHMEM_STAGING == 0 && BLOCK_SIZE == 1 &&
+                                   (!KV_bounds_check ||
+                                    ((k_stride & 7) == 0 && (k_offset & 3) == 0 && k_block_full));
         coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> SfMat = coopmat<ACC_TYPE, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
         coopmat<float16_t, gl_ScopeSubgroup, MatBc, 16, gl_MatrixUseA> KMat;
         coopmat<float16_t, gl_ScopeSubgroup, 16, MatBr, gl_MatrixUseB> QMat;
 
         [[unroll]] for (uint32_t d = 0; d < HSK_pad / 16; ++d) {
             // If SHMEM_STAGING is set, a Bc * HSK_pad size tile of K is loaded to shmem
-            // If not, f16 K is loaded directly from global memory if aligned, otherwise
-            // staged through a Bc * MatBr size staging buffer.
+            // If not, f16 K is loaded directly from global memory if aligned/in-bounds,
+            // otherwise staged through a Bc * MatBr size staging buffer.
             // If K is not type f16, then it is always staged for dequantization.
+            const bool k_direct = k_direct_base && (d * 16 + 16 <= HSK);
             if (SHMEM_STAGING == 0) {
 #if BLOCK_SIZE == 1
-            if (KV_bounds_check || d * 16 + 16 > HSK) {
+            if (!k_direct) {
 #endif
             barrier();
             [[unroll]] for (uint32_t idx = 0; idx < Bc * MatBr / 4; idx += gl_WorkGroupSize.x) {
@@ -285,7 +297,7 @@ void main() {
 #endif
 
 #if BLOCK_SIZE == 1
-            if (KV_bounds_check || d * 16 + 16 > HSK)
+            if (!k_direct)
 #endif
             {
                 uint coord = (gl_SubgroupID * MatBc) * kvsh_stride;
@@ -415,9 +427,19 @@ void main() {
 
         const uint num_hsv_tiles = (HSV + MatBc * row_split - 1) / (MatBc * row_split); // round up
 
+        // A full Bc-row block in bounds (and a head-dim tile fully inside HSV) can read
+        // V directly from global memory even when the "aligned" variant is off.
+        const bool v_block_full = !KV_bounds_check || (j + 1) * Bc <= KV;
+        const bool v_direct_base = SHMEM_STAGING == 0 && BLOCK_SIZE == 1 &&
+                                   (!KV_bounds_check ||
+                                    ((v_stride & 7) == 0 && (v_offset & 3) == 0 && v_block_full));
+
         // Each subgroup handles HSV/4 columns
         [[unroll]] for (uint32_t hsv_tile = 0; hsv_tile < num_hsv_tiles; ++hsv_tile) {
             const uint hsv_offset = (hsv_tile * row_split + gl_SubgroupID) * 16;
+            const bool v_direct = v_direct_base &&
+                                  (!KV_bounds_check ||
+                                   (hsv_tile * MatBc * row_split + MatBc * row_split <= HSV));
 
             coopmat<float16_t, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator> PVMat = coopmat<float16_t, gl_ScopeSubgroup, MatBc, MatBr, gl_MatrixUseAccumulator>(0);
 
@@ -427,13 +449,13 @@ void main() {
             const uint v_loads_per_thread = v_total / gl_WorkGroupSize.x;
 
             // If SHMEM_STAGING is set, a Bc * HSV_pad size tile of V is loaded to shmem.
-            // If not, f16 V is loaded directly from global memory if aligned, otherwise
-            // staged through a Bc * MatBr size staging buffer.
+            // If not, f16 V is loaded directly from global memory if aligned/in-bounds,
+            // otherwise staged through a Bc * MatBr size staging buffer.
             // If V is not type f16, then it is always staged for dequantization.
             if (SHMEM_STAGING == 0) {
 #if BLOCK_SIZE == 1
-            // For f16, only preload if not aligned
-            if (KV_bounds_check) {
+            // For f16, only preload if not direct
+            if (!v_direct) {
 #endif
             [[unroll]] for (uint32_t i = 0; i < v_loads_per_thread; ++i) {
                 const uint idx = i * gl_WorkGroupSize.x + tid;
@@ -472,7 +494,7 @@ void main() {
 
                     if (SHMEM_STAGING == 0) {
 #if BLOCK_SIZE == 1
-                    if (!KV_bounds_check) {
+                    if (v_direct) {
                         // F16 values can be loaded directly from global memory
                         const uint v_tile_row = j * Bc + bc_chunk * MatBc;
                         const uint v_tile_offset = v_offset / 4 + v_tile_row * v_stride / 4 + hsv_offset / 4;

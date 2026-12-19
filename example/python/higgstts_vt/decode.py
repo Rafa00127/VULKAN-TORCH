@@ -53,15 +53,10 @@ def dac_decode(rt, w, codes):
     # deliberately drops DAC's ("DAC in HiggsAudioV2Tokenizer ... removes the final nn.Tanh
     # activation function"), so these weights emit the waveform directly. Keeping upstream
     # DAC's tanh made our PCM tanh(the official) — 3e-2 off, see tools/check_higgs_ref.py.
-    # (a PT [1,32,7] weight collapses its leading 1 under ggml, so do the
-    #  single-output conv directly as im2col + mul_mat.)
+    # Native fused Conv1d (Cout=1, K=7): reads x directly, no 224*T im2col buffer.
     x = mt.snake_1d(x, w["codec.ac_dec.snake1.alpha"])
-    im = mt.im2col_rafa(x, 7, 1, 3, 1)                                  # ne=[224, T]
-    w2d = mt.reshape(w["codec.ac_dec.conv2.weight"], [1, 32 * 7])       # PT [1,224] ne=[224,1]
-    # Via linear, so the weight is src0: it is F16, and both CUDA and CPU reject an F16 src1
-    # (the reversed mul_mat(im, w) only works because Vulkan tolerates it). Cout==1, so the
-    # operand swap's transposed result reads back the same T samples in the same order.
-    x = mt.add(mt.linear(im, w2d), w["codec.ac_dec.conv2.bias"])        # ne=[1,T]
+    x = mt.add(mt.conv1d(x, w["codec.ac_dec.conv2.weight"], 1, 3, 1),
+               w["codec.ac_dec.conv2.bias"])                            # ne=[1,T]
     c = mt.contiguous(x)
     c.mark_output()
     g.exit()

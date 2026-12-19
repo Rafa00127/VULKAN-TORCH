@@ -138,6 +138,8 @@ VT_API void* vt_rope_multi(void* a, void* pos, int n_dims, int s0, int s1, int s
 VT_API void* vt_flash_attn(void* q, void* k, void* v, void* mask, float scale, float max_bias,
                            float logit_softcap);  // mask may be NULL
 VT_API void* vt_conv1d(void* x, void* w, int stride, int pad, int dilation);
+// grouped conv1d: w [Cout, Cin/groups, K], x [T, Cin] -> y [T_out, Cout].
+VT_API void* vt_conv1d_groups(void* x, void* w, int stride, int pad, int dilation, int groups);
 VT_API void* vt_conv1d_dw(void* x, void* w, int stride, int pad, int dilation);
 VT_API void* vt_conv2d(void* a, void* b, int s0, int s1, int p0, int p1, int d0, int d1);
 VT_API void* vt_conv2d_tiled(void* a, void* b, int s0, int s1, int p0, int p1, int d0, int d1, int n_tiles);

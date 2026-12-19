@@ -55,8 +55,14 @@ public:
     bool conv_coopmat() const;
     // True where the backend natively implements ConvTranspose1d with the
     // pre-permuted w_perm layout (Vulkan cm1 polyphase kernel). False on CPU/HIP
-    // or without the matrix-core path; callers then use mul_mat + col2im_1d.
+    // or without the matrix-core path; callers then fall back to the LEGACY
+    // mul_mat + col2im_1d composition (kept only for those backends, not default).
     bool conv_transpose_1d_native() const;
+    // True where the backend implements the native fused conv1d op
+    // (GGML_OP_CONV_1D: Vulkan cm1 shader conv1d.comp, or CPU direct loop).
+    // False on CUDA/HIP / non-cm1 Vulkan (and VT_VK_NO_CONV1D=1); callers then
+    // fall back to the LEGACY im2col_rafa + mul_mat composition.
+    bool conv1d_native() const;
 
 private:
     ggml_backend_t backend_ = nullptr;

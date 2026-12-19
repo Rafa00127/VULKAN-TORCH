@@ -22,7 +22,12 @@ void main() {
     uint total = p.C * p.T;
     if (idx >= total) return;
 
+#if defined(SNAKE_1D_TM)
+    // time-major: x ne=[C, T], flat c + t*C -> channel = idx % C
+    uint ic = idx % p.C;
+#else
     uint ic = idx / p.T;
+#endif
     float a = alpha[ic] + 1e-9;
     float ax = a * x[idx];
     float s = sin(ax);

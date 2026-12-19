@@ -50,6 +50,21 @@ public sealed class HiggsWeights : IDisposable
         return t;
     }
 
+    /// <summary>Store a computed weight as F16 (PT-order shape) in device memory.</summary>
+    public Tensor PutF16(string name, long[] shape, float[] data)
+    {
+        var bytes = new byte[data.Length * 2];
+        for (int i = 0; i < data.Length; i++)
+        {
+            var hs = BitConverter.GetBytes((Half)data[i]);
+            bytes[i * 2] = hs[0];
+            bytes[i * 2 + 1] = hs[1];
+        }
+        var t = _mem.Tensor(shape, Ops.F16, bytes);
+        _t[name] = t;
+        return t;
+    }
+
     public Tensor this[string name] =>
         _t.TryGetValue(name, out var t)
             ? t

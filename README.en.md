@@ -185,6 +185,12 @@ TL;DR: "they're all about the same."
 
 For C++ HiggsTTS I won't reinvent the wheel in this repo — just use [this project](https://github.com/Rafa00127/HiggsTTS.cpp). Same ggml-vulkan backend. The C++ version doesn't enable the graph cache, because it measured to make little difference for this case — though comparing a cached build against a non-cached C++ build is a *tiny* bit unfair.
 
+**Convolution routing**: `conv1d` / `conv2d` / `conv_transpose_1d` / `conv_transpose_2d`
+all default to their native fused kernels (Vulkan cm1; conv1d also has a direct CPU
+implementation). The old im2col / col2im paths (`im2col_rafa + mul_mat`, `ggml_conv_2d`
+im2col, `mul_mat + col2im_1d`, the old output-space `TRANSPOSE` conv2d_mm) are kept only
+as **legacy fallbacks** and are no longer used by default; see `docs/native_conv_routing.md`.
+
 **Single op** (ms):
 
 | | C++ | C# | Python |

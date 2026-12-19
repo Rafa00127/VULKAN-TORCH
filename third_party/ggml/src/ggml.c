@@ -1035,6 +1035,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "IM2COL_3D",
     "IM2COL_RAFA",
     "SNAKE_1D",
+    "CONV_1D",
     "CONV_2D",
     "CONV_3D",
     "CONV_2D_DW",
@@ -1090,7 +1091,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "RMS_NORM_GATED",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1153,6 +1154,9 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "im2col(x)",
     "im2col_back(x)",
     "im2col_3d(x)",
+    "im2col_rafa(x)",
+    "snake_1d(x)",
+    "conv_1d(x)",
     "conv_2d(x)",
     "conv_3d(x)",
     "conv_2d_dw(x)",
@@ -1208,7 +1212,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rms_norm_gated(x, w, z)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4544,6 +4548,31 @@ struct ggml_tensor * ggml_snake_1d(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
     ggml_format_name(result, "%s (snake_1d)", x->name);
 
+    int32_t params[1] = { 0 };
+    ggml_set_op_params(result, params, sizeof(params));
+    result->op     = GGML_OP_SNAKE_1D;
+    result->src[0] = x;
+    result->src[1] = alpha;
+
+    return result;
+}
+
+// ggml_snake_1d_tm: time-major snake_1d, x ne=[C, T], alpha [C] aligns on ne0.
+
+struct ggml_tensor * ggml_snake_1d_tm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * alpha) {
+    GGML_ASSERT(ggml_is_matrix(x));
+    GGML_ASSERT(ggml_is_vector(alpha));
+    GGML_ASSERT(x->ne[0] == alpha->ne[0]);     // channels in ne[0] (time-major layout)
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    ggml_format_name(result, "%s (snake_1d_tm)", x->name);
+
+    int32_t params[1] = { 1 };
+    ggml_set_op_params(result, params, sizeof(params));
     result->op     = GGML_OP_SNAKE_1D;
     result->src[0] = x;
     result->src[1] = alpha;
@@ -4706,6 +4735,54 @@ struct ggml_tensor* ggml_conv_1d_ph(
         int                   s,
         int                   d) {
     return ggml_conv_1d(ctx, a, b, s, a->ne[0] / 2, d);
+}
+
+// ggml_conv_1d_direct: native fused conv1d in time-major layout.
+// a ne=[K, Cin, Cout], b ne=[Cin, T] -> dst ne=[Cout, T_out].
+struct ggml_tensor * ggml_conv_1d_direct(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        int                   s0,
+        int                   p0,
+        int                   d0) {
+    return ggml_conv_1d_direct_groups(ctx, a, b, s0, p0, d0, 1);
+}
+
+// Grouped variant: a ne=[K, Cin/groups, Cout], b ne=[Cin, T] -> dst ne=[Cout, T_out].
+// Output channel oc belongs to group oc / (Cout/groups).
+struct ggml_tensor * ggml_conv_1d_direct_groups(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        int                   s0,
+        int                   p0,
+        int                   d0,
+        int                   groups) {
+    GGML_ASSERT(groups > 0);
+    GGML_ASSERT(a->ne[2] % groups == 0);
+    GGML_ASSERT(b->ne[0] % groups == 0);
+    GGML_ASSERT(a->ne[1] == b->ne[0] / groups);
+    GGML_ASSERT(s0 > 0 && p0 >= 0 && d0 > 0);
+    GGML_ASSERT(b->ne[2] == 1 && b->ne[3] == 1);
+
+    const int64_t Cout = a->ne[2];
+    const int64_t T_out = ggml_calc_conv_output_size(b->ne[1], a->ne[0], s0, p0, d0);
+    GGML_ASSERT(T_out > 0);
+
+    const int64_t ne[4] = { Cout, T_out, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, b->type, 4, ne);
+    ggml_set_op_params_i32(result, 0, s0);
+    ggml_set_op_params_i32(result, 1, p0);
+    ggml_set_op_params_i32(result, 2, d0);
+    ggml_set_op_params_i32(result, 3, groups);
+
+    result->op     = GGML_OP_CONV_1D;
+    result->src[0] = a;
+    result->src[1] = b;
+    ggml_format_name(result, "%s (conv_1d)", a->name);
+
+    return result;
 }
 
 // ggml_conv_1d_dw

@@ -1,0 +1,62 @@
+#version 450
+
+#include "types.glsl"
+
+// Block copy for GGML_OP_CPY / CONT / DUP (see ggml_vk_copy_block_plan).
+//
+// The host selects this path when the innermost dims 0..k-1 are packed
+// contiguously in BOTH src and dst (one block of B*type_size bytes, a multiple
+// of 16), every outer stride is a multiple of 16 and all elements match.  That
+// covers the common "permuted view -> contiguous" copies that the generic
+// element-wise dup shader does at 120-200 GB/s:
+//   * attention head layout [T,H,D] -> [H,T,D]  (block = D, strides swapped)
+//   * KV-cache prefix copy [D, lk, H] from a [D, max_ctx, H] cache (block =
+//     lk*D, outer stride = max_ctx*D)
+//
+// Every iteration copies one 16-byte vector.  The linear index walks v (inside
+// a block) fastest, then r (dim k), then c (dim k+1), then batch (dim k+2), so
+// a warp issues contiguous 512-byte reads/writes for both layouts.
+//
+// All offsets and strides below are in 16-byte (uvec4) units.
+layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
+layout(binding = 1) writeonly buffer D { uvec4 data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uint32_t B;        // uvec4 per block
+    uint32_t R;        // dim k size
+    uint32_t C;        // dim k+1 size
+    uint32_t batch;    // dim k+2 size
+    uint32_t src_nb1;  // src stride of dim k
+    uint32_t src_nb2;  // src stride of dim k+1
+    uint32_t src_nb3;  // src stride of dim k+2
+    uint32_t dst_nb1;  // dst stride of dim k
+    uint32_t dst_nb2;  // dst stride of dim k+1
+    uint32_t dst_nb3;  // dst stride of dim k+2
+    uint32_t src_base; // descriptor misalignment of src, uvec4 units
+    uint32_t dst_base; // descriptor misalignment of dst, uvec4 units
+    uint32_t total;    // B * R * C * batch
+    uint32_t order;    // 0: r fastest (row-major src), 1: c fastest (col-major src)
+} p;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint32_t stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint32_t i = gl_GlobalInvocationID.x; i < p.total; i += stride) {
+        const uint32_t v   = i % p.B;
+        const uint32_t blk = i / p.B;
+        uint32_t r, c;
+        if (p.order != 0u) {
+            // src is contiguous along dim k+1: walk c first so loads stream
+            c = blk % p.C;
+            r = (blk / p.C) % p.R;
+        } else {
+            r = blk % p.R;
+            c = (blk / p.R) % p.C;
+        }
+        const uint32_t b   = blk / (p.R * p.C);
+        const uint32_t src_off = p.src_base + r * p.src_nb1 + c * p.src_nb2 + b * p.src_nb3 + v;
+        const uint32_t dst_off = p.dst_base + r * p.dst_nb1 + c * p.dst_nb2 + b * p.dst_nb3 + v;
+        data_d[dst_off] = data_a[src_off];
+    }
+}

@@ -66,7 +66,7 @@ public static class EncodeRef
                 int i = a % k, j = a / k;
                 f[(long)oc * k * cg + a] = wflat[(oc * cg + j) * k + i] * (g[i] / norm[i]);
             }
-        w.Put("__pce_fused", new long[] { c, (long)k * cg }, f);
+        w.PutF16("__pce_fused", new long[] { c, (long)k * cg }, f);
     }
 
     private static float[] F16ToF32(byte[] bytes)
@@ -81,22 +81,14 @@ public static class EncodeRef
 
     private static Tensor Pce(HiggsWeights w, Tensor x, int t)
     {
-        var wf = w["__pce_fused"];                      // PT [768, 6144]
-        const int kc = PceK * PceCg;
-        const ulong nbb = PceC * 4;                     // nb1 of x
-        Tensor? acc = null;
-        for (int gi = 0; gi < PceNg; gi++)
-        {
-            var xg = Ops.Contiguous(Ops.View2d(x, PceCg, t, nbb, (ulong)(gi * PceCg * 4)));
-            var cols = Ops.Im2colRafa(xg, PceK, 1, 64, 1);
-            cols = Ops.View2d(cols, kc, t, (ulong)(kc * 4), 0);            // SamePad: crop last col
-            var wg = Ops.View2d(wf, kc, PceCg, (ulong)(kc * 4), (ulong)((long)gi * PceCg * kc * 4));
-            var o = Ops.MulMat(cols, wg);                                 // PT [48, T]
-            acc = acc is null ? o : Ops.Concat(acc, o, 0);
-        }
-        var bias = Ops.Reshape(w["codec.sem.encoder.pce.conv.bias"], new long[] { PceC, 1 });
-        acc = Ops.Gelu(Ops.Add(acc!, bias));
-        return Ops.Transpose(acc);                                        // PT [T, 768]
+        // One grouped Conv1d(768->768, k=128, groups=16) in the native fused GGML_OP_CONV_1D
+        // kernel instead of 16 x (im2col_rafa + mul_mat). __pce_fused PT [768, 6144] (f16) is
+        // per-oc contiguous as (Cg, K) -> view as PT [768, 48, 128].
+        var w3 = Ops.Reshape(w["__pce_fused"], new long[] { PceC, PceCg, PceK });
+        var y = Ops.Conv1dGroups(x, w3, 1, PceK / 2, 1, PceNg);          // PT [T+1, 768]
+        var bias = Ops.Reshape(w["codec.sem.encoder.pce.conv.bias"], new long[] { 1, PceC });
+        y = Ops.Gelu(Ops.Add(y, bias));
+        return Ops.View2d(y, PceC, t, (ulong)(PceC * 4), 0);             // SamePad: crop last col
     }
 
     private static Tensor NormOverTime(Tensor x)

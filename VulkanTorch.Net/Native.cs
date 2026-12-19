@@ -109,6 +109,7 @@ internal static class Native
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr vt_rope(IntPtr a, IntPtr pos, int nDims, int mode, int nCtxOrig, float freqBase, float freqScale, float extFactor, float attnFactor, float betaFast, float betaSlow);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr vt_flash_attn(IntPtr q, IntPtr k, IntPtr v, IntPtr mask, float scale, float maxBias, float logitSoftcap);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr vt_conv1d(IntPtr x, IntPtr w, int stride, int pad, int dilation);
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr vt_conv1d_groups(IntPtr x, IntPtr w, int stride, int pad, int dilation, int groups);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr vt_conv1d_dw(IntPtr x, IntPtr w, int stride, int pad, int dilation);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr vt_conv2d(IntPtr a, IntPtr b, int s0, int s1, int p0, int p1, int d0, int d1);
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] internal static extern IntPtr vt_conv_transpose_1d(IntPtr x, IntPtr wPerm, int stride, int oc);

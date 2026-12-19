@@ -223,7 +223,7 @@ PYBIND11_MODULE(_vulkantorch, m) {
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("mask") = py::none(),
         py::arg("scale"), py::arg("max_bias") = 0.0f, py::arg("logit_softcap") = 0.0f);
     m.def("conv1d", &conv1d, py::arg("x"), py::arg("w"), py::arg("stride") = 1, py::arg("pad") = 0,
-          py::arg("dilation") = 1);
+          py::arg("dilation") = 1, py::arg("groups") = 1);
     m.def("conv1d_dw", &conv1d_dw, py::arg("x"), py::arg("w"), py::arg("stride") = 1,
           py::arg("pad") = 0, py::arg("dilation") = 1);
     m.def("conv2d", &conv2d, py::arg("a"), py::arg("b"), py::arg("s0") = 1, py::arg("s1") = 1,

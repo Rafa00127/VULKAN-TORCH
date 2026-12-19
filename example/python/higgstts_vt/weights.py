@@ -33,9 +33,13 @@ class HiggsWeights:
             if name.startswith(prefixes):
                 self.t[name] = self.file.tensor(name)
 
-    def put(self, name, arr):
-        a = np.ascontiguousarray(arr, dtype=np.float32)
-        self.t[name] = self.mem.tensor(list(a.shape), a.tobytes())
+    def put(self, name, arr, dtype=np.float32):
+        a = np.ascontiguousarray(arr, dtype=dtype)
+        if dtype == np.float16:
+            # ggml_type F16 = 1
+            self.t[name] = self.mem.tensor(list(a.shape), 1, a.tobytes())
+        else:
+            self.t[name] = self.mem.tensor(list(a.shape), a.tobytes())
 
     def __len__(self):
         return len(self.t)

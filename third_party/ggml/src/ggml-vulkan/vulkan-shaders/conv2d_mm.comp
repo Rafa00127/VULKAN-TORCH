@@ -61,6 +61,8 @@ layout(push_constant) uniform parameter {
     // fastdiv helper values
     uint32_t OWmp;   uint32_t OWL;
     uint32_t OWOHmp; uint32_t OWOHL;
+    // split-K variant only (SPLIT_K): number of CRS-block splits, grid.z = split id
+    uint32_t split_k;
 }
 
 p;
@@ -168,7 +170,12 @@ P,Q=OH,OW
 */
 
 uint32_t B_idx_K   = gl_WorkGroupID.x;
+#ifdef SPLIT_K
+uint32_t B_idx_NPQ = gl_WorkGroupID.y;
+uint32_t split_id  = gl_WorkGroupID.z;
+#else
 uint32_t B_idx_NPQ = gl_WorkGroupID.y + gl_WorkGroupID.z * 512;
+#endif
 
 uint32_t T_y = tid / NT_NPQ;
 uint32_t T_x = tid % NT_NPQ;
@@ -308,7 +315,14 @@ void main() {
 #ifndef TRANSPOSE
     a_dense = (p.nb01 == KW) && (p.nb02 == KW * KH) && (p.nb03 == CRS);
 #endif
+#ifdef SPLIT_K
+    const uint32_t crs_per_split = splitWork(NB_CRS, p.split_k);
+    const uint32_t crs_beg = min(split_id * crs_per_split, NB_CRS);
+    const uint32_t crs_end = min(NB_CRS, crs_beg + crs_per_split);
+    fill_crs_table(crs_beg, crs_beg & 1u);
+#else
     fill_crs_table(0, 0);
+#endif
     barrier();
 #else
     float regC[TS_K][TS_NPQ];
@@ -319,7 +333,11 @@ void main() {
     }
 #endif
     /* Advance block in CRS dim */
+#ifdef SPLIT_K
+    [[dont_unroll]] for (uint32_t B_idx_CRS = crs_beg; B_idx_CRS < crs_end; B_idx_CRS++) {
+#else
     [[dont_unroll]] for (uint32_t B_idx_CRS = 0; B_idx_CRS < NB_CRS; B_idx_CRS++) {
+#endif
 #ifdef COOPMAT
         const uint32_t tab_cur = B_idx_CRS & 1u;
         const bool crs_full = ((B_idx_CRS + 1) * BS_CRS <= CRS);
@@ -601,7 +619,11 @@ void main() {
                     const uint OW_idx = NPQ_idx - N_idx * ohw - OH_idx * p.OW;
                     const uint dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
                     if (K_idx < K && NPQ_idx < NPQ) {
+#ifdef SPLIT_K
+                        dst_data[split_id * n_elems_out + dst_idx] = D_TYPE(Cst[stage + col * TM + row]);
+#else
                         dst_data[dst_idx] = D_TYPE(Cst[stage + col * TM + row]);
+#endif
                     }
                 }
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -619,7 +641,11 @@ void main() {
                 uint32_t OW_idx  = NPQ_idx - N_idx * p.OH * p.OW - OH_idx * p.OW;
                 uint32_t dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
                 if (K_idx < K && NPQ_idx < NPQ) {
+#ifdef SPLIT_K
+                    dst_data[split_id * n_elems_out + dst_idx] = regC[T_ly][T_lx];
+#else
                     dst_data[dst_idx] = regC[T_ly][T_lx];
+#endif
                 }
             }
         }

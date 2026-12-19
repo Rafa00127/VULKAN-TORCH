@@ -322,6 +322,9 @@ void* vt_flash_attn(void* q, void* k, void* v, void* mask, float scale, float mb
 void* vt_conv1d(void* x, void* w, int stride, int pad, int dil) {
     VT_TRY(unwrap(conv1d(wrap(x), wrap(w), stride, pad, dil)), nullptr);
 }
+void* vt_conv1d_groups(void* x, void* w, int stride, int pad, int dil, int groups) {
+    VT_TRY(unwrap(conv1d(wrap(x), wrap(w), stride, pad, dil, groups)), nullptr);
+}
 void* vt_conv2d(void* a, void* b, int s0, int s1, int p0, int p1, int d0, int d1) {
     VT_TRY(unwrap(conv2d(wrap(a), wrap(b), s0, s1, p0, p1, d0, d1)), nullptr);
 }

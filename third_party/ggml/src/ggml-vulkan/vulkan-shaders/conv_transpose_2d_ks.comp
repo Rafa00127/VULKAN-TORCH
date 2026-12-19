@@ -1,0 +1,311 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+#include "types.glsl"
+
+// Fused ConvTranspose2d for kernel size == stride (KH = KW = S), p = 0, d = 1.
+//
+//   src0 W:  PT [IC, OC, S, S] -> ggml ne=[S, S, OC, IC]
+//   src1 x:  PT [N, IC, H, W]  -> ggml ne=[W, H, IC, N]
+//   dst  y:  PT [N, OC, H*S, W*S] -> ggml ne=[W*S, H*S, OC, N]
+//
+// With KH = KW = S every input pixel contributes through exactly one kernel
+// tap per output phase, and the S*S taps for one (oc, ic) are CONTIGUOUS in
+// the weight layout:
+//   y[n, oc, ih*S+ph, iw*S+pw] = sum_ic x[n, ic, ih, iw] * W[ic, oc, ph, pw]
+//
+// Flatten the output channel and phase into one GEMM row
+//   m = oc*S*S + ph*S + pw   (same order as W's contiguous per-ic block),
+// then the whole op is ONE GEMM (M = OC*S*S, K = IC, N = N*H*W):
+//   C[m, q] = sum_ic A[m, ic] * B[ic, q]
+//   A[m, ic] = W[ic, m]   -> for fixed ic, A's whole column is contiguous in
+//                           global memory (coalesced loads, no tap overfetch)
+//   B[ic, q] = x[n, ic, ih, iw]  (spatial-contiguous, loaded once for all S*S
+//                           phases -- the old per-phase grid read it S^2 times)
+// The store then pixel-shuffles C back into y: for one (oc, ph) the S values
+// pw=0..S-1 are adjacent rows of the C fragment and land in S adjacent output
+// floats (S == 2 fast path writes them as pairs -> coalesced stores).
+//
+// Weight shared memory is stored as [K=IC][M] row-major and consumed by
+// coopMatLoad as a ColumnMajor M x K matrix; input is [K=IC][Q] row-major
+// (RowMajor B), the same shared layouts as the cm1 conv2d kernel.
+
+layout(binding = 0) readonly buffer A { A_TYPE knl_data[]; };
+layout(binding = 1) readonly buffer B { B_TYPE src_data[]; };
+layout(binding = 2) writeonly buffer D { D_TYPE dst_data[]; };
+
+layout(push_constant) uniform parameter {
+    uint32_t OC;
+    uint32_t IC;
+    uint32_t N;
+    uint32_t H;
+    uint32_t W;
+    uint32_t OH;
+    uint32_t OW;
+    uint32_t KH;
+    uint32_t KW;
+    uint32_t stride;
+} p;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint BS_M  = 128;  // expanded (oc,ph,pw) rows per block
+layout(constant_id = 2) const uint BS_Q  = 128;  // spatial positions per block
+layout(constant_id = 3) const uint BS_IC = 32;   // input channels per K-block
+layout(constant_id = 4) const uint WM    = 64;   // subgroup tile (M)
+layout(constant_id = 5) const uint WN    = 64;   // subgroup tile (Q)
+layout(constant_id = 6) const uint NUM_SUBGROUPS = 4;
+layout(constant_id = 7) const uint SHMEM_PAD = 8;
+
+const uint TM = 16;
+const uint TN = 16;
+const uint TK = 16;
+const uint B_V = 8;
+const uint cms_per_row = WM / TM;
+const uint cms_per_col = WN / TN;
+const uint warps_M     = BS_M / WM;
+const uint warps_N     = BS_Q / WN;
+
+const uint A_STRIDE2 = (BS_M + SHMEM_PAD) / 2;   // f16vec2 units, [IC][BS_M]
+const uint B_STRIDE  = BS_Q + SHMEM_PAD;         // float16_t units, [IC][BS_Q]
+
+uint32_t tid = gl_LocalInvocationID.x;
+const uint32_t WG_SIZE = gl_WorkGroupSize.x;
+
+shared f16vec2 Ash[BS_IC * A_STRIDE2];
+shared float16_t Bsh[BS_IC * B_STRIDE];
+shared float Cst[TM * TN * NUM_SUBGROUPS];
+shared uint  qb[BS_Q];
+
+f16vec2 pack2(float a, float b) {
+    return f16vec2(float16_t(a), float16_t(b));
+}
+
+void main() {
+    const uint S = p.stride;
+    const uint S2 = S * S;
+    const uint M_total = p.OC * S2;
+    const uint m0 = gl_WorkGroupID.x * BS_M;
+    if (m0 >= M_total) {
+        return;
+    }
+    const uint q0 = (gl_WorkGroupID.y + gl_WorkGroupID.z * 512) * BS_Q;
+    const uint q_count = p.N * p.H * p.W;
+    if (q0 >= q_count) {
+        return;
+    }
+
+    const uint HW  = p.H * p.W;
+    const uint oHW = p.OH * p.OW;
+    const uint dst_batch = p.OC * oHW;
+
+    // ---- per-tile output base table: qb[ql] = n*dst_batch + ih*S*OW + iw*S ----
+    for (uint i = tid; i < BS_Q; i += WG_SIZE) {
+        const uint q = q0 + i;
+        if (q < q_count) {
+            const uint qn  = q / HW;
+            const uint rem = q - qn * HW;
+            const uint ih  = rem / p.W;
+            const uint iw  = rem - ih * p.W;
+            qb[i] = qn * dst_batch + ih * S * p.OW + iw * S;
+        } else {
+            qb[i] = 0xFFFFFFFFu;
+        }
+    }
+
+    const uint warp_r = gl_SubgroupID / warps_N;
+    const uint warp_c = gl_SubgroupID % warps_N;
+
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
+    [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
+        sums[i] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    const uint num_icb = (p.IC + BS_IC - 1) / BS_IC;
+
+    // ---- A (weights) load: 4 contiguous M values per thread ----
+    // Weight layout is W[ic * M_total + m], so consecutive threads (a_col_grp)
+    // read consecutive 4-float chunks -> fully coalesced along M.
+    const uint a_groups   = BS_M / 4;
+    const uint a_col_grp  = tid % a_groups;
+    const uint a_row_lane = tid / a_groups;
+    const uint a_row_step = WG_SIZE / a_groups;
+    const uint a_m_off    = a_col_grp * 4;
+    const uint a_pair_off = a_col_grp * 2;
+
+    // ---- B (input) load: B_V spatial columns per thread ----
+    const uint b_groups   = BS_Q / B_V;
+    const uint b_col_grp  = tid % b_groups;
+    const uint b_row_lane = tid / b_groups;
+    const uint b_row_step = WG_SIZE / b_groups;
+
+    uint b_off[B_V];
+    bool b_ok[B_V];
+    [[unroll]] for (uint j = 0; j < B_V; j++) {
+        const uint ql = b_col_grp + j * b_groups;
+        const uint q  = q0 + ql;
+        const bool ok = q < q_count;
+        uint off = 0;
+        if (ok) {
+            const uint qn  = q / HW;
+            const uint rem = q - qn * HW;
+            const uint ih  = rem / p.W;
+            const uint iw  = rem - ih * p.W;
+            off = qn * p.IC * HW + ih * p.W + iw;
+        }
+        b_off[j] = off;
+        b_ok[j]  = ok;
+    }
+
+    const bool q_full = (q0 + BS_Q <= q_count);
+
+    [[dont_unroll]] for (uint icb = 0; icb < num_icb; icb++) {
+        const uint ic0 = icb * BS_IC;
+        const bool ic_full = (ic0 + BS_IC <= p.IC);
+
+        // ---- A: W[ic * M_total + m] ----
+        [[dont_unroll]] for (uint r = a_row_lane; r < BS_IC; r += a_row_step) {
+            const uint ic = ic0 + r;
+            const bool icok = ic_full || (ic < p.IC);
+            const uint mg = m0 + a_m_off;
+            float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+            if (icok) {
+                const uint base = ic * M_total + mg;
+                if (mg + 3 < M_total) {
+                    v0 = float(knl_data[base + 0]);
+                    v1 = float(knl_data[base + 1]);
+                    v2 = float(knl_data[base + 2]);
+                    v3 = float(knl_data[base + 3]);
+                } else {
+                    if (mg + 0 < M_total) v0 = float(knl_data[base + 0]);
+                    if (mg + 1 < M_total) v1 = float(knl_data[base + 1]);
+                    if (mg + 2 < M_total) v2 = float(knl_data[base + 2]);
+                    if (mg + 3 < M_total) v3 = float(knl_data[base + 3]);
+                }
+            }
+            const uint sp = r * A_STRIDE2 + a_pair_off;
+            Ash[sp]     = pack2(v0, v1);
+            Ash[sp + 1] = pack2(v2, v3);
+        }
+
+        // ---- B: x[n, ic, ih, iw] ----
+        if (ic_full) {
+            [[dont_unroll]] for (uint r = b_row_lane; r < BS_IC; r += b_row_step) {
+                const uint ic_off = (ic0 + r) * HW;
+                if (q_full) {
+                    [[unroll]] for (uint j = 0; j < B_V; j++) {
+                        Bsh[r * B_STRIDE + b_col_grp + j * b_groups] =
+                            float16_t(float(src_data[b_off[j] + ic_off]));
+                    }
+                } else {
+                    [[unroll]] for (uint j = 0; j < B_V; j++) {
+                        const bool ok = b_ok[j];
+                        const uint idx = ok ? (b_off[j] + ic_off) : 0u;
+                        const float val = ok ? float(src_data[idx]) : 0.0;
+                        Bsh[r * B_STRIDE + b_col_grp + j * b_groups] = float16_t(val);
+                    }
+                }
+            }
+        } else {
+            [[dont_unroll]] for (uint r = b_row_lane; r < BS_IC; r += b_row_step) {
+                const uint ic = ic0 + r;
+                const bool rok = ic < p.IC;
+                const uint ic_off = ic * HW;
+                [[unroll]] for (uint j = 0; j < B_V; j++) {
+                    const bool ok = rok && b_ok[j];
+                    const uint idx = ok ? (b_off[j] + ic_off) : 0u;
+                    const float val = ok ? float(src_data[idx]) : 0.0;
+                    Bsh[r * B_STRIDE + b_col_grp + j * b_groups] = float16_t(val);
+                }
+            }
+        }
+
+        barrier();
+
+        // ---- coopmat implicit GEMM: (BS_M x BS_IC) @ (BS_IC x BS_Q) ----
+        // Ash is [IC][M] row-major = ColumnMajor M x IC matrix.
+        [[unroll]] for (uint ks = 0; ks < BS_IC / TK; ks++) {
+            coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
+            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                const uint m_frag = warp_r * WM + cm_row * TM;
+                const uint a_off  = (ks * TK) * A_STRIDE2 + (m_frag / 2);
+                coopMatLoad(cache_a[cm_row], Ash, a_off, A_STRIDE2,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+                const uint b_off_g = (ks * TK) * B_STRIDE + warp_c * WN + cm_col * TN;
+                coopMatLoad(cache_b, Bsh, b_off_g, B_STRIDE,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    sums[cm_col * cms_per_row + cm_row] =
+                        coopMatMulAdd(cache_a[cm_row], cache_b,
+                                      sums[cm_col * cms_per_row + cm_row]);
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    // ---- store: pixel-shuffle C back into y ----
+    const uint sg_id   = gl_SubgroupID;
+    const uint sg_lane = gl_SubgroupInvocationID;
+    const uint sg_size = WG_SIZE / NUM_SUBGROUPS;
+    const uint stage   = sg_id * (TM * TN);
+
+    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            coopMatStore(sums[cm_col * cms_per_row + cm_row], Cst, stage, TM,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            if (S == 2) {
+                // TM=16 rows = 4 oc x (ph 0/1, pw 0/1). One item writes the
+                // (pw=0,pw=1) pair of one (oc, ph, q) -> 2 adjacent output floats;
+                // adjacent lanes take adjacent q columns -> coalesced pairs.
+                const uint base_m = m0 + warp_r * WM + cm_row * TM;
+                const uint items = TN * (TM / 4) * 2;
+                for (uint it = sg_lane; it < items; it += sg_size) {
+                    const uint col  = it % TN;
+                    const uint t    = it / TN;
+                    const uint ph   = t % 2;
+                    const uint oc_l = t / 2;
+                    const uint row0 = oc_l * 4 + ph * 2;
+                    const uint mg   = base_m + row0;
+                    const uint ql   = warp_c * WN + cm_col * TN + col;
+                    const uint off  = qb[ql];
+                    if (mg < M_total && off != 0xFFFFFFFFu) {
+                        const uint oc = mg >> 2;
+                        const uint d  = off + oc * oHW + ph * p.OW;
+                        dst_data[d + 0] = D_TYPE(Cst[stage + col * TM + row0 + 0]);
+                        dst_data[d + 1] = D_TYPE(Cst[stage + col * TM + row0 + 1]);
+                    }
+                }
+            } else {
+                const uint base_m = m0 + warp_r * WM + cm_row * TM;
+                for (uint i = sg_lane; i < TN * TM; i += sg_size) {
+                    const uint col = i % TN;
+                    const uint row = i / TN;
+                    const uint mg  = base_m + row;
+                    const uint ql  = warp_c * WN + cm_col * TN + col;
+                    const uint off = qb[ql];
+                    if (mg < M_total && off != 0xFFFFFFFFu) {
+                        const uint oc    = mg / S2;
+                        const uint phase = mg - oc * S2;
+                        const uint ph    = phase / S;
+                        const uint pw    = phase - ph * S;
+                        dst_data[off + oc * oHW + ph * p.OW + pw] =
+                            D_TYPE(Cst[stage + col * TM + row]);
+                    }
+                }
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+}

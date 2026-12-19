@@ -5600,6 +5600,71 @@ void ggml_compute_forward_rope_back(const ggml_compute_params* params, ggml_tens
     }
 }
 
+// ggml_compute_forward_conv_1d
+// Native direct conv1d in time-major layout:
+//   src0 kernel ne=[K, Cin, Cout], src1 x ne=[Cin, T] -> dst ne=[Cout, T_out].
+// Used by GGML_OP_CONV_1D (CPU backend + fallback/tests).
+void ggml_compute_forward_conv_1d(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* src0 = dst->src[0];
+    const ggml_tensor* src1 = dst->src[1];
+
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(src1));
+    GGML_ASSERT((src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
+                src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+
+    const int32_t s0 = ((const int32_t*)dst->op_params)[0];
+    const int32_t p0 = ((const int32_t*)dst->op_params)[1];
+    const int32_t d0 = ((const int32_t*)dst->op_params)[2];
+    const int32_t groups = ((const int32_t*)dst->op_params)[3] > 0 ? ((const int32_t*)dst->op_params)[3] : 1;
+
+    const int64_t K     = src0->ne[0];
+    const int64_t Cin_g = src0->ne[1];   // input channels per group
+    const int64_t Cout  = src0->ne[2];
+    const int64_t Cint  = src1->ne[0];   // total input channels = Cin_g * groups
+    const int64_t T     = src1->ne[1];
+    const int64_t T_out = dst->ne[1];
+    const int64_t Cout_g = Cout / groups;
+
+    GGML_ASSERT(Cint == Cin_g * groups);
+    GGML_ASSERT(Cout % groups == 0);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const float* x = (const float*)src1->data;
+    float* y       = (float*)dst->data;
+    const bool w_f16 = (src0->type == GGML_TYPE_F16);
+    const float* wf  = (const float*)src0->data;
+    const ggml_fp16_t* wh = (const ggml_fp16_t*)src0->data;
+
+    const int64_t total = T_out * Cout;
+    for (int64_t idx = ith; idx < total; idx += nth) {
+        const int64_t t  = idx / Cout;
+        const int64_t oc = idx - t * Cout;
+        const int64_t g  = oc / Cout_g;
+        float sum = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            const int64_t tin = t * s0 - p0 + k * d0;
+            if (tin < 0 || tin >= T) {
+                continue;
+            }
+            const float* xrow = x + tin * Cint + g * Cin_g;
+            const int64_t wbase = oc * Cin_g * K + k;
+            if (w_f16) {
+                for (int64_t ic = 0; ic < Cin_g; ++ic) {
+                    sum += xrow[ic] * GGML_CPU_FP16_TO_FP32(wh[wbase + ic * K]);
+                }
+            } else {
+                for (int64_t ic = 0; ic < Cin_g; ++ic) {
+                    sum += xrow[ic] * wf[wbase + ic * K];
+                }
+            }
+        }
+        y[t * Cout + oc] = sum;
+    }
+}
+
 // ggml_compute_forward_conv_transpose_1d
 
 static void ggml_compute_forward_conv_transpose_1d_f16_f32(const ggml_compute_params* params, ggml_tensor* dst) {
@@ -6257,8 +6322,10 @@ void ggml_compute_forward_snake_1d(const ggml_compute_params* params, ggml_tenso
     GGML_ASSERT(alpha->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
-    const int T = (int)x->ne[0];
-    const int C = (int)x->ne[1];
+    // op_params[0] == 1: time-major layout, x ne=[C, T] (channels in ne[0])
+    const int tm = ((const int32_t *) dst->op_params)[0];
+    const int T = tm ? (int)x->ne[1] : (int)x->ne[0];
+    const int C = tm ? (int)x->ne[0] : (int)x->ne[1];
     const int n = C * T;
 
     const float*  x_data = (const float*)x->data;
@@ -6272,7 +6339,7 @@ void ggml_compute_forward_snake_1d(const ggml_compute_params* params, ggml_tenso
     const int i1 = ((int64_t)n * (ith + 1)) / nth;
 
     for (int idx = i0; idx < i1; idx++) {
-        const int ic = idx / T;  // ne[0]=T, flat: t + c*T → c = idx/T
+        const int ic = tm ? (idx % C) : (idx / T);  // time-major flat: c + t*C
         const float a = a_data[ic] + 1e-9f;
         const float ax = a * x_data[idx];
         const float s = sinf(ax);

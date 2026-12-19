@@ -29,28 +29,21 @@ def build_pce_weight(w):
     a = np.arange(PCE_K * PCE_CG)
     i, j = a % PCE_K, a // PCE_K                                                # kernel / in-group index
     F = W[:, j, i].T * (g[i] / norm[i])[:, None]                                # [K*Cg, OC]
-    w.put("__pce_fused", F.T)                                                   # PT [OC, K*Cg]
+    w.put("__pce_fused", F.T, np.float16)                                       # PT [OC, K*Cg]
 
 
 def pce(w, x, T):
     """Positional conv embedding: grouped conv + bias + GELU + SamePad crop.
     x: PT [T, 768] -> returns PT [T, 768]."""
-    wf = w["__pce_fused"]                 # PT [768, 6144], ne=[6144,768]
-    KC = PCE_K * PCE_CG
-    NBB = PCE_C * 4                       # nb1 of x (stride between T)
-    outs = []
-    for gi in range(PCE_NG):
-        xg = mt.contiguous(mt.view_2d(x, PCE_CG, T, NBB, gi * PCE_CG * 4))       # ne=[48,T]
-        cols = mt.im2col_rafa(xg, PCE_K, 1, 64, 1)                               # ne=[6144,T+1]
-        cols = mt.view_2d(cols, KC, T, KC * 4, 0)                                # SamePad: crop last col
-        wg = mt.view_2d(wf, KC, PCE_CG, KC * 4, gi * PCE_CG * KC * 4)            # ne=[6144,48]
-        outs.append(mt.mul_mat(cols, wg))                                        # ne=[T,48] -> PT [48,T]
-    acc = outs[0]
-    for o in outs[1:]:
-        acc = mt.concat(acc, o, 0)                                               # PT [768, T]
-    bias = mt.reshape(w["codec.sem.encoder.pce.conv.bias"], [PCE_C, 1])          # ne=[1,768]
-    acc = mt.gelu(mt.add(acc, bias))
-    return mt.transpose(acc)                                                     # PT [T, 768]
+    # One grouped Conv1d(768->768, k=128, groups=16) in the native fused GGML_OP_CONV_1D
+    # kernel (conv1d.comp, cm1) instead of 16 x (im2col_rafa + mul_mat).
+    # __pce_fused PT [768, 6144] (f16) is per-oc contiguous as (Cg, K) -> view as PT [768, 48, 128].
+    w3 = mt.reshape(w["__pce_fused"], [PCE_C, PCE_CG, PCE_K])
+    y = mt.conv1d(x, w3, 1, PCE_K // 2, 1, PCE_NG)              # PT [T+1, 768] (ne=[768,T+1])
+    bias = mt.reshape(w["codec.sem.encoder.pce.conv.bias"], [1, PCE_C])   # ne=[768,1]
+    y = mt.gelu(mt.add(y, bias))
+    # SamePad: crop the trailing column -> contiguous PT [T, 768] (ne=[768,T])
+    return mt.view_2d(y, PCE_C, T, PCE_C * 4, 0)
 
 
 def norm_over_time(x):

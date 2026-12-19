@@ -397,86 +397,96 @@ Tensor flash_attn(const Tensor& q, const Tensor& k, const Tensor& v, const Tenso
     return Tensor(r, &g);
 }
 
-Tensor conv1d(const Tensor& x, const Tensor& w, int stride, int pad, int dilation) {
+Tensor conv1d(const Tensor& x, const Tensor& w, int stride, int pad, int dilation, int groups) {
     Graph& g = cur();
-    ggml_context* ctx = g.ctx();
-    // x: [T, Cin] (ne=[Cin, T]); w: [Cout, Cin, K] (ne=[K, Cin, Cout]).
+    // DEFAULT: native fused GGML_OP_CONV_1D — one implicit-GEMM node in this API's
+    // time-major layout. Vulkan cm1 lowers it with vulkan-shaders/conv1d.comp
+    // ([Cout,Cin/groups,K] weights are contiguous per oc, input rows contiguous in ic,
+    // fp16 cooperatives with fp32 accumulation); the CPU backend has a direct
+    // implementation (ggml_compute_forward_conv_1d). groups > 1 splits output channels
+    // into groups blocks (Cout must be divisible by groups, x channels = Cin*Cout/... see
+    // ggml_conv_1d_direct_groups): w [Cout, Cin/groups, K], x [T, Cin].
+    //
+    // x: [T, Cin] (ne=[Cin, T]); w: [Cout, Cin/groups, K] (ne=[K, Cin/groups, Cout]) ->
+    // y: [T_out, Cout] (ne=[Cout, T_out]).
+    if (groups < 1) throw std::runtime_error("conv1d: groups must be >= 1");
+    if (g.device().conv1d_native()) {
+        ggml_tensor* r = groups == 1
+            ? ggml_conv_1d_direct(g.ctx(), w.raw(), x.raw(), stride, pad, dilation)
+            : ggml_conv_1d_direct_groups(g.ctx(), w.raw(), x.raw(), stride, pad, dilation, groups);
+        g.add(r);
+        return Tensor(r, &g);
+    }
+    // LEGACY FALLBACK only — old workaround im2col_rafa + mul_mat composition, kept
+    // for backends without GGML_OP_CONV_1D (CUDA/HIP, non-cm1 Vulkan) and for
+    // VT_VK_NO_CONV1D=1 A/B. Not the default path anymore.
     // Read ne[] directly: Tensor::shape() collapses size-1 dims, so a 1-channel conv
     // (Cout == 1) reports rank 2 and loses K.
+    ggml_context* ctx = g.ctx();
     const int64_t K = w.raw()->ne[0];
-    const int64_t Cin = w.raw()->ne[1];
+    const int64_t Cin_g = w.raw()->ne[1];
     const int64_t Cout = w.raw()->ne[2];
-    ggml_tensor* cols = ggml_im2col_rafa(ctx, x.raw(), static_cast<int>(K), stride, pad, dilation,
-                                         GGML_TYPE_F32);
-    ggml_tensor* w2d = ggml_reshape_2d(ctx, w.raw(), Cin * K, Cout);
-    ggml_tensor* y = ggml_mul_mat(ctx, w2d, cols);
-    g.add(y);
-    return Tensor(y, &g);
+    if (groups == 1) {
+        ggml_tensor* cols = ggml_im2col_rafa(ctx, x.raw(), static_cast<int>(K), stride, pad, dilation,
+                                             GGML_TYPE_F32);
+        ggml_tensor* w2d = ggml_reshape_2d(ctx, w.raw(), Cin_g * K, Cout);
+        ggml_tensor* y = ggml_mul_mat(ctx, w2d, cols);
+        g.add(y);
+        return Tensor(y, &g);
+    }
+    if (Cout % groups != 0 || x.raw()->ne[0] % groups != 0 || Cin_g * groups != x.raw()->ne[0]) {
+        throw std::runtime_error("conv1d: groups incompatible with shapes");
+    }
+    const int64_t Cout_g = Cout / groups;
+    const size_t  x_nb1  = x.raw()->nb[1];
+    const size_t  w_nb1  = (size_t) (K * Cin_g) * ggml_type_size(w.raw()->type);
+    const int64_t T      = x.raw()->ne[1];
+    ggml_tensor* acc = nullptr;
+    for (int gi = 0; gi < groups; ++gi) {
+        ggml_tensor* xg = ggml_view_2d(ctx, x.raw(), Cin_g, T, x_nb1,
+                                       (size_t) gi * Cin_g * ggml_type_size(x.raw()->type));
+        ggml_tensor* cols = ggml_im2col_rafa(ctx, xg, static_cast<int>(K), stride, pad, dilation,
+                                             GGML_TYPE_F32);
+        ggml_tensor* wg = ggml_view_2d(ctx, w.raw(), K * Cin_g, Cout_g, w_nb1,
+                                       (size_t) gi * Cout_g * w_nb1);
+        ggml_tensor* yg = ggml_mul_mat(ctx, wg, cols);
+        acc = acc == nullptr ? yg : ggml_concat(ctx, acc, yg, 0);
+    }
+    g.add(acc);
+    return Tensor(acc, &g);
 }
 
 Tensor conv2d(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0, int d1) {
-    Graph& g = cur();
-    ggml_tensor* r = ggml_conv_2d(g.ctx(), a.raw(), b.raw(), s0, s1, p0, p1, d0, d1);
-    g.add(r);
-    return Tensor(r, &g);
-}
-
-Tensor conv2d_direct(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0,
-                     int d1) {
+    // Routed to the native fused implicit-GEMM node (GGML_OP_CONV_2D, lowered by
+    // conv2d_mm.comp / cm1 coopmat on Vulkan). The old ggml_conv_2d im2col composite
+    // (and conv2d_tiled's im2col tiling) is LEGACY only and no longer used here.
+    // Measured 2026-12-19 on RX 7900 XTX (.crush/tmp/bench_conv_kernels.py, 22 shapes
+    // from 3x3 64->64 @16x16 to 9x9 256->128 @96x464): direct wins 22/22 shapes,
+    // 1.23-6.81x faster; e.g. 3x3 512->768 @48x800 4.74 ms vs 15.05 ms (57.4 vs 18.1
+    // TFLOPS), 9x9 256->128 @96x464 3.79 ms vs 15.05 ms tiled (62.3 vs 15.7 TFLOPS).
+    // It also never materialises the KH*KW*IC * OH*OW im2col buffer, so the 2 GiB
+    // per-buffer limit that motivated conv2d_tiled no longer applies. Every backend
+    // built here supports GGML_OP_CONV_2D (ggml-cpu, ggml-vulkan, ggml-cuda).
     Graph& g = cur();
     ggml_tensor* r = ggml_conv_2d_direct(g.ctx(), a.raw(), b.raw(), s0, s1, p0, p1, d0, d1);
     g.add(r);
     return Tensor(r, &g);
 }
 
+Tensor conv2d_direct(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0,
+                     int d1) {
+    // Kept as an explicit name for callers that already select the fused path; now an
+    // alias of conv2d (which routes here for every conv2d).
+    return conv2d(a, b, s0, s1, p0, p1, d0, d1);
+}
+
 Tensor conv2d_tiled(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p1, int d0,
                     int d1, int n_tiles) {
-    Graph& g = cur();
-    ggml_context* ctx = g.ctx();
-    ggml_tensor* k = a.raw();
-    ggml_tensor* bt = b.raw();
-    const int64_t IW = bt->ne[0], IH = bt->ne[1], IC = bt->ne[2], N = bt->ne[3];
-    const int64_t KW = k->ne[0], KH = k->ne[1];
-    const int64_t K_eff = (KW - 1) * d0 + 1;
-    const int64_t OW = (IW + 2 * p0 - K_eff) / s0 + 1;
-
-    // auto tile count: keep each chunk's im2col (KH*KW*IC * OH*OW_tile floats) small
-    if (n_tiles <= 0) {
-        const int64_t per_col = KH * KW * IC * IH * (int64_t)sizeof(float);
-        const int64_t budget = 256LL << 20;  // ~256 MiB per chunk's im2col
-        n_tiles = (int)((OW * per_col + budget - 1) / budget);
-        if (n_tiles < 1) n_tiles = 1;
-    }
-    if (n_tiles <= 1 || OW <= 0) return conv2d(a, b, s0, s1, p0, p1, d0, d1);
-
-    // xp: input zero-padded left+right in W -> [IW + 2*p0, IH, IC, N]; conv then uses p=0
-    ggml_tensor* xp = bt;
-    if (p0 > 0) {
-        // zeros of shape [p0, IH, IC, N] = scale(view(bt), 0) (view must be made contiguous first)
-        ggml_tensor* zw = ggml_cont(ctx, ggml_view_4d(ctx, bt, p0, IH, IC, N, bt->nb[1],
-                                                      bt->nb[2], bt->nb[3], 0));
-        ggml_tensor* z = ggml_scale(ctx, zw, 0.0f);
-        xp = ggml_pad(ctx, ggml_concat(ctx, z, bt, 0), p0, 0, 0, 0);
-        g.add(xp);
-    }
-
-    const int64_t per = (OW + n_tiles - 1) / n_tiles;
-    ggml_tensor* out = nullptr;
-    for (int64_t ow0 = 0; ow0 < OW; ow0 += per) {
-        const int64_t ow1 = std::min(ow0 + per, OW);
-        const int64_t in_w = (ow1 - ow0 - 1) * s0 + K_eff;   // slice width needed
-        ggml_tensor* bs = ggml_cont(ctx, ggml_view_4d(ctx, xp, in_w, IH, IC, N, xp->nb[1],
-                                                      xp->nb[2], xp->nb[3],
-                                                      (size_t)(ow0 * s0) * xp->nb[0]));
-        ggml_tensor* c = ggml_conv_2d(ctx, k, bs, s0, s1, 0, p1, d0, d1);
-        if (out == nullptr) {
-            out = c;
-        } else {
-            out = ggml_concat(ctx, out, c, 0);
-        }
-        g.add(out);
-    }
-    return Tensor(out, &g);
+    // Obsolete since conv2d routes to the fused single-node kernel: there is no im2col
+    // buffer to split, so no per-buffer limit to tile around. Keep the signature (and
+    // ignore n_tiles) for API/ABI compatibility; identical result to conv2d.
+    (void) n_tiles;
+    return conv2d(a, b, s0, s1, p0, p1, d0, d1);
 }
 
 Tensor conv1d_dw(const Tensor& x, const Tensor& w, int stride, int pad, int dilation) {
@@ -503,13 +513,14 @@ Tensor conv_transpose_1d(const Tensor& x, const Tensor& w_perm, int stride, int 
     Graph& g = cur();
     ggml_context* ctx = g.ctx();
     // x: PT [T, Cin] (ne [Cin, T]); w_perm: PT [K*OC, IC] (ne [IC, K*OC]).
-    // Native fused polyphase kernel when available (Vulkan cm1); otherwise the
-    // historical mul_mat + col2im_1d composition.
+    // DEFAULT: native fused polyphase cm1 kernel (conv_transpose_1d.comp) on Vulkan.
     if (g.device().conv_transpose_1d_native()) {
         ggml_tensor* y = ggml_conv_transpose_1d_wperm(ctx, w_perm.raw(), x.raw(), stride, oc);
         g.add(y);
         return Tensor(y, &g);
     }
+    // LEGACY FALLBACK only: the old two-op mul_mat + col2im_1d workaround (kept for
+    // CPU/HIP/non-cm1 Vulkan and VT_VK_NO_CT1D=1; not used by default).
     ggml_tensor* col = ggml_mul_mat(ctx, w_perm.raw(), x.raw());
     ggml_tensor* y = ggml_col2im_1d(ctx, col, stride, oc, 0);
     g.add(y);
@@ -517,6 +528,9 @@ Tensor conv_transpose_1d(const Tensor& x, const Tensor& w_perm, int stride, int 
 }
 
 Tensor im2col_rafa(const Tensor& x, int K, int s0, int p0, int d0, ggml_type dst_type) {
+    // LEGACY utility: the user's original 1D im2col shader. No longer used by the
+    // default conv1d route (native GGML_OP_CONV_1D); still exposed because some
+    // model code (Higgs DAC tail's single-output conv) and the fallback use it.
     Graph& g = cur();
     ggml_tensor* r = ggml_im2col_rafa(g.ctx(), x.raw(), K, s0, p0, d0, dst_type);
     g.add(r);
@@ -526,16 +540,20 @@ Tensor im2col_rafa(const Tensor& x, int K, int s0, int p0, int d0, ggml_type dst
 Tensor snake_1d(const Tensor& x, const Tensor& alpha) {
     Graph& g = cur();
     ggml_context* ctx = g.ctx();
-    // ggml_snake_1d expects x with ne0 = T (per-channel alpha aligns on ne1).
-    // Our API is PT [T, C] (ne0 = C), so transpose in and back out.
-    ggml_tensor* xt = ggml_cont(ctx, ggml_transpose(ctx, x.raw()));  // ne0 = T
-    ggml_tensor* y = ggml_snake_1d(ctx, xt, alpha.raw());
-    ggml_tensor* yt = ggml_cont(ctx, ggml_transpose(ctx, y));        // back to PT [T, C]
-    g.add(yt);
-    return Tensor(yt, &g);
+    // Our API is PT [T, C] (ggml ne0 = C, ne1 = T). ggml_snake_1d_tm takes that
+    // layout directly (alpha aligns on ne0), so the old transpose-in + snake +
+    // transpose-out (two full contiguous copies per call) collapses to one
+    // contiguous() for non-contiguous inputs (e.g. a transposed conv_transpose_1d
+    // output) and nothing for the common contiguous case.
+    const Tensor xc = contiguous(x);
+    ggml_tensor* y = ggml_snake_1d_tm(ctx, xc.raw(), alpha.raw());
+    g.add(y);
+    return Tensor(y, &g);
 }
 
 Tensor col2im_1d(const Tensor& col, int s0, int oc, int p0) {
+    // LEGACY utility: used only by the old conv_transpose_1d mul_mat+col2im
+    // fallback (non-cm1/CPU/HIP or VT_VK_NO_CT1D=1), not by the default path.
     Graph& g = cur();
     ggml_tensor* r = ggml_col2im_1d(g.ctx(), col.raw(), s0, oc, p0);
     g.add(r);
@@ -551,6 +569,10 @@ Tensor conv2d_dw(const Tensor& a, const Tensor& b, int s0, int s1, int p0, int p
 }
 
 Tensor conv_transpose_2d(const Tensor& a, const Tensor& b, int stride) {
+    // One GGML_OP_CONV_TRANSPOSE_2D node. DEFAULT on Vulkan cm1: the native
+    // polyphase kernels (conv_transpose_2d.comp general / conv_transpose_2d_ks.comp
+    // when KH==KW==stride). The old output-space conv2d_mm TRANSPOSE path is LEGACY
+    // fallback only (non-cm1 Vulkan, CPU/HIP ggml stock op, or VT_VK_NO_CT2D=1).
     Graph& g = cur();
     ggml_tensor* r = ggml_conv_transpose_2d_p0(g.ctx(), a.raw(), b.raw(), stride);
     g.add(r);

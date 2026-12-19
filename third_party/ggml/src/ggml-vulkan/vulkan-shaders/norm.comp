@@ -10,6 +10,11 @@ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer X {A_TYPE data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+#ifdef NORM_AFFINE
+// fused NORM + MUL(w) + ADD(b) epilogue (w, b are [KX], broadcast over rows)
+layout (binding = 2) readonly buffer W {float data_w[];};
+layout (binding = 3) readonly buffer B {float data_b[];};
+#endif
 
 shared vec2 sum[BLOCK_SIZE];
 
@@ -22,7 +27,9 @@ void main() {
     [[unroll]] for (uint col = tid; col < p.KX; col += BLOCK_SIZE) {
         const float xi = float(data_a[row*p.KX + col]);
         sum[tid].x += xi;
-        sum[tid].y += xi * xi;
+        // precise: block fma contraction so fused/unfused shader variants reduce identically
+        precise float xi2 = xi * xi;
+        sum[tid].y += xi2;
     }
 
     // sum up partial sums and write back result
@@ -39,6 +46,15 @@ void main() {
     const float inv_std = inversesqrt(var + p.param1);
 
     [[unroll]] for (uint col = tid; col < p.KX; col += BLOCK_SIZE) {
-        data_d[row*p.KX + col] = D_TYPE((float(data_a[row*p.KX + col]) - mean) * inv_std);
+#ifdef NORM_AFFINE
+        // precise: separate f32 roundings for norm, *w and +b (bit-identical to the
+        // unfused NORM -> MUL -> ADD chain, no fma contraction)
+        precise float v = (float(data_a[row*p.KX + col]) - mean) * inv_std;
+        v = v * data_w[col];
+        v = v + data_b[col];
+#else
+        precise float v = (float(data_a[row*p.KX + col]) - mean) * inv_std;
+#endif
+        data_d[row*p.KX + col] = D_TYPE(v);
     }
 }

@@ -534,6 +534,7 @@ extern "C" {
         GGML_OP_IM2COL_3D,
         GGML_OP_IM2COL_RAFA,
         GGML_OP_SNAKE_1D,
+        GGML_OP_CONV_1D,
         GGML_OP_CONV_2D,
         GGML_OP_CONV_3D,
         GGML_OP_CONV_2D_DW,
@@ -2050,6 +2051,37 @@ extern "C" {
             int                   s,  // stride
             int                   d); // dilation
 
+    // Native fused 1D convolution (single GGML_OP_CONV_1D node, lowered by the
+    // Vulkan cm1 shader conv1d.comp; CPU has a direct implementation too).
+    // Layout is this fork's time-major one:
+    //   a (kernel) ne=[K, Cin, Cout] (PT [Cout, Cin, K])
+    //   b (data)   ne=[Cin, T]       (PT [T, Cin])
+    //   result     ne=[Cout, T_out]  (PT [T_out, Cout])
+    //   T_out = (T + 2*p0 - d0*(K-1) - 1)/s0 + 1
+    GGML_API struct ggml_tensor * ggml_conv_1d_direct(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            int                   s0,
+            int                   p0,
+            int                   d0);
+
+    // Grouped variant of ggml_conv_1d_direct (groups=1 == the function above).
+    //   a (kernel) ne=[K, Cin/groups, Cout] (PT [Cout, Cin/groups, K])
+    //   b (data)   ne=[Cin, T]              (PT [T, Cin])
+    //   result     ne=[Cout, T_out]         (PT [T_out, Cout])
+    // Output channel oc belongs to group oc / (Cout/groups) and reads input channels
+    // [g*(Cin/groups), (g+1)*(Cin/groups)). Requires Cout % groups == 0 and
+    // Cin % groups == 0. groups is stored in op_params[3] (1 for the plain op).
+    GGML_API struct ggml_tensor * ggml_conv_1d_direct_groups(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            int                   s0,
+            int                   p0,
+            int                   d0,
+            int                   groups);
+
     // depthwise
     // TODO: this is very likely wrong for some cases! - needs more testing
     GGML_API struct ggml_tensor * ggml_conv_1d_dw(
@@ -2159,6 +2191,14 @@ extern "C" {
     // alpha: [C]     F32 — per-channel learnable parameter
     // result: [T, C] F32 — same shape as x
     GGML_API struct ggml_tensor * ggml_snake_1d(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * alpha);
+
+    // Time-major variant: x ne=[C, T] (channels in ne[0], time in ne[1]),
+    // alpha [C] aligns on ne[0]. Same math as ggml_snake_1d, no transpose needed
+    // for the library's PT [T, C] activation layout.
+    GGML_API struct ggml_tensor * ggml_snake_1d_tm(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
             struct ggml_tensor  * alpha);
