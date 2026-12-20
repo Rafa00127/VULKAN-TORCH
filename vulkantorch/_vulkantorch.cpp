@@ -56,8 +56,25 @@ PYBIND11_MODULE(_vulkantorch, m) {
         .def_property_readonly(
             "dtype", [](const Tensor& t) { return static_cast<int>(t.dtype()); },
             "ggml type of this tensor (compare against vt.F32 / vt.F16 / vt.I32).")
-        .def("to_host", &Tensor::to_host)
-        .def("to_bytes", [](const Tensor& t) { return py::bytes(t.to_host_bytes()); })
+        // GPU waits return to Python with the GIL released: a synchronous readback
+        // (and compute_if_needed) can block for as long as the graph runs, and a GUI
+        // thread that waits on the GIL would freeze for that whole time.
+        .def("to_host", [](const Tensor& t) {
+            std::vector<float> out;
+            {
+                py::gil_scoped_release release;
+                out = t.to_host();
+            }
+            return out;
+        })
+        .def("to_bytes", [](const Tensor& t) {
+            std::string out;
+            {
+                py::gil_scoped_release release;
+                out = t.to_host_bytes();
+            }
+            return py::bytes(out);
+        })
         .def("mark_output", &Tensor::mark_output)
         .def("backend_name", &Tensor::backend_name)
         .def("__repr__", &Tensor::repr);
@@ -91,7 +108,10 @@ PYBIND11_MODULE(_vulkantorch, m) {
         // graph-cache replay: update a captured input, then compute()
         // compute() is one-shot; replaying a scheduler-allocated graph changes the result,
         // so use alloc_static() once after capture, then compute_static() every replay.
-        .def("compute", &Graph::compute)
+        .def("compute", [](Graph& g) {
+            py::gil_scoped_release release;   // blocks until the GPU finishes
+            g.compute();
+        })
         .def("set_matmul_f32acc", &Graph::set_matmul_f32acc, py::arg("on"),
              "Use f32 accumulation for F16-weight compute (GGML_PREC_F32 on every\n"
              "MUL_MAT and FLASH_ATTN_EXT node): the Vulkan backend then runs the coopmat\n"
@@ -99,8 +119,14 @@ PYBIND11_MODULE(_vulkantorch, m) {
              "f16-accumulator rounding error in the encoder. Small-m matmuls (matvec\n"
              "shaders, e.g. single-token decode) already accumulate in float and are\n"
              "unaffected. Set before compute()/alloc_static().")
-        .def("alloc_static", &Graph::alloc_static)
-        .def("compute_static", &Graph::compute_static)
+        .def("alloc_static", [](Graph& g) {
+            py::gil_scoped_release release;
+            g.alloc_static();
+        })
+        .def("compute_static", [](Graph& g) {
+            py::gil_scoped_release release;   // blocks until the GPU finishes
+            g.compute_static();
+        })
         .def(
             "set_input",
             [](Graph& g, const Tensor& t, py::bytes b) {
@@ -110,14 +136,23 @@ PYBIND11_MODULE(_vulkantorch, m) {
             py::arg("tensor"), py::arg("data_bytes"));
 
     py::class_<Memory, std::shared_ptr<Memory>>(m, "Memory")
-        .def(py::init<Device, size_t>(), py::arg("device"), py::arg("bytes"))
+        .def(py::init([](Device dev, size_t bytes) {
+                 py::gil_scoped_release release;   // Vulkan buffer allocation
+                 return std::make_shared<Memory>(dev, bytes);
+             }),
+             py::arg("device"), py::arg("bytes"))
         .def("device", &Memory::device)
-        .def("tensor", [](Memory& mem, const std::vector<int64_t>& shape) { return mem.tensor(shape); },
+        .def("tensor",
+             [](Memory& mem, const std::vector<int64_t>& shape) {
+                 py::gil_scoped_release release;
+                 return mem.tensor(shape);
+             },
              py::arg("shape"))
         .def(
             "tensor",
             [](Memory& mem, const std::vector<int64_t>& shape, py::bytes b) {
                 const std::string s = b;
+                py::gil_scoped_release release;
                 return mem.tensor(shape, s.data(), s.size());
             },
             py::arg("shape"), py::arg("data_bytes"))
@@ -125,19 +160,28 @@ PYBIND11_MODULE(_vulkantorch, m) {
             "tensor",
             [](Memory& mem, const std::vector<int64_t>& shape, int dtype, py::bytes b) {
                 const std::string s = b;
+                py::gil_scoped_release release;
                 return mem.tensor(shape, static_cast<ggml_type>(dtype), s.data(), s.size());
             },
             py::arg("shape"), py::arg("dtype"), py::arg("data_bytes"));
 
     py::class_<GgufFile>(m, "GgufFile")
-        .def(py::init<const std::string&, Device, size_t>(), py::arg("path"), py::arg("device"),
-             py::arg("arena_bytes"))
+        .def(py::init([](const std::string& path, Device dev, size_t arena_bytes) {
+                 py::gil_scoped_release release;   // parses the GGUF header from disk
+                 return std::make_unique<GgufFile>(path, dev, arena_bytes);
+             }),
+             py::arg("path"), py::arg("device"), py::arg("arena_bytes"))
         .def("names", &GgufFile::names)
         .def("has", &GgufFile::has, py::arg("name"))
         .def("shape", &GgufFile::shape, py::arg("name"))
         .def("type_name", &GgufFile::type_name, py::arg("name"))
         .def("nbytes", &GgufFile::nbytes, py::arg("name"))
-        .def("tensor", &GgufFile::tensor, py::arg("name"));
+        .def("tensor",
+             [](GgufFile& f, const std::string& name) {
+                 py::gil_scoped_release release;   // disk read + H2D upload
+                 return f.tensor(name);
+             },
+             py::arg("name"));
 
     m.attr("F32") = static_cast<int>(GGML_TYPE_F32);
     m.attr("F16") = static_cast<int>(GGML_TYPE_F16);
