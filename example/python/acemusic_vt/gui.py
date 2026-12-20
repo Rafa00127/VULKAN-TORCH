@@ -81,6 +81,33 @@ DATA_DIR = Path(DATA)
 
 SAMPLERS = ("midpoint", "ab3", "euler", "euler16", "euler50")
 LANGUAGES = ("", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru")
+# "指定调性" drop-down: 12 roots x major/minor (same spelling the model writes in the plan).
+KEYSCALE_ROOTS = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+KEYSCALES = tuple(f"{root} {mode}" for root in KEYSCALE_ROOTS for mode in ("major", "minor"))
+
+
+# Value widgets that ignore the mouse wheel: scrolling the form with the cursor
+# over a spin box / combo box / slider must never edit its value.  The ignored
+# event is propagated by Qt to the parent scroll area, so the page still scrolls.
+# Values stay editable by typing, the arrow keys, or the combo box popup.
+class _SpinBox(QSpinBox):
+    def wheelEvent(self, event):  # noqa: N802 - Qt override
+        event.ignore()
+
+
+class _DoubleSpinBox(QDoubleSpinBox):
+    def wheelEvent(self, event):  # noqa: N802 - Qt override
+        event.ignore()
+
+
+class _ComboBox(QComboBox):
+    def wheelEvent(self, event):  # noqa: N802 - Qt override
+        event.ignore()
+
+
+class _Slider(QSlider):
+    def wheelEvent(self, event):  # noqa: N802 - Qt override
+        event.ignore()
 
 
 def _fmt_time(seconds: float) -> str:
@@ -499,7 +526,7 @@ class GenerateTab(QWidget):
 
         self.auto_duration = QCheckBox("时长自动（模型决定）")
         self.auto_duration.setChecked(True)
-        self.duration_spin = QDoubleSpinBox()
+        self.duration_spin = _DoubleSpinBox()
         self.duration_spin.setRange(0.08, 600.0)
         self.duration_spin.setDecimals(2)
         self.duration_spin.setValue(30.0)
@@ -510,7 +537,7 @@ class GenerateTab(QWidget):
         grid.addWidget(self.duration_spin, 0, 1)
 
         self.use_max_duration = QCheckBox("最大时长上限")
-        self.max_duration_spin = QDoubleSpinBox()
+        self.max_duration_spin = _DoubleSpinBox()
         self.max_duration_spin.setRange(0.08, 600.0)
         self.max_duration_spin.setDecimals(2)
         self.max_duration_spin.setValue(120.0)
@@ -521,7 +548,7 @@ class GenerateTab(QWidget):
         grid.addWidget(self.max_duration_spin, 0, 3)
 
         self.use_bpm = QCheckBox("指定 BPM")
-        self.bpm_spin = QDoubleSpinBox()
+        self.bpm_spin = _DoubleSpinBox()
         self.bpm_spin.setRange(0.08, 300.0)
         self.bpm_spin.setDecimals(2)
         self.bpm_spin.setValue(120.0)
@@ -531,15 +558,16 @@ class GenerateTab(QWidget):
         grid.addWidget(self.bpm_spin, 1, 1)
 
         self.use_keyscale = QCheckBox("指定调性")
-        self.keyscale_edit = QLineEdit()
-        self.keyscale_edit.setPlaceholderText("如 C major / F# minor")
-        self.keyscale_edit.setEnabled(False)
-        self.use_keyscale.toggled.connect(self.keyscale_edit.setEnabled)
+        self.keyscale_combo = _ComboBox()
+        self.keyscale_combo.addItems(KEYSCALES)
+        self.keyscale_combo.setToolTip("下拉选择调性（12 个根音 × 大调/小调），写入 plan 的 keyscale，如 C major / F# minor")
+        self.keyscale_combo.setEnabled(False)
+        self.use_keyscale.toggled.connect(self.keyscale_combo.setEnabled)
         grid.addWidget(self.use_keyscale, 1, 2)
-        grid.addWidget(self.keyscale_edit, 1, 3)
+        grid.addWidget(self.keyscale_combo, 1, 3)
 
         self.use_timesig = QCheckBox("指定拍号")
-        self.timesig_combo = QComboBox()
+        self.timesig_combo = _ComboBox()
         self.timesig_combo.setEditable(True)
         self.timesig_combo.addItems(["2", "3", "4", "6", "8"])
         self.timesig_combo.setCurrentText("4")
@@ -548,7 +576,7 @@ class GenerateTab(QWidget):
         grid.addWidget(self.use_timesig, 2, 0)
         grid.addWidget(self.timesig_combo, 2, 1)
 
-        self.language_combo = QComboBox()
+        self.language_combo = _ComboBox()
         self.language_combo.setEditable(True)
         self.language_combo.addItem("自动 / 不限", "")
         for code in LANGUAGES[1:]:
@@ -556,7 +584,7 @@ class GenerateTab(QWidget):
         grid.addWidget(QLabel("演唱语言"), 2, 2)
         grid.addWidget(self.language_combo, 2, 3)
 
-        self.seed_spin = QSpinBox()
+        self.seed_spin = _SpinBox()
         self.seed_spin.setRange(0, 2147483647)
         self.seed_spin.setValue(42)
         grid.addWidget(QLabel("随机种子 Seed"), 3, 0)
@@ -584,13 +612,13 @@ class GenerateTab(QWidget):
         sv.addWidget(self.score_edit)
         row = QHBoxLayout()
         row.addWidget(QLabel("移调（半音）"))
-        self.semitones_spin = QSpinBox()
+        self.semitones_spin = _SpinBox()
         self.semitones_spin.setRange(-12, 12)
         self.semitones_spin.setValue(0)
         self.semitones_spin.setToolTip("整份乐谱移调：调号、所有声部与和弦一起移动（-12..12 半音）")
         row.addWidget(self.semitones_spin)
         row.addWidget(QLabel("人声移八度"))
-        self.octaves_spin = QSpinBox()
+        self.octaves_spin = _SpinBox()
         self.octaves_spin.setRange(-2, 2)
         self.octaves_spin.setValue(0)
         self.octaves_spin.setToolTip("只移动人声声部（-2..+2 八度），调性与伴奏不变")
@@ -608,19 +636,19 @@ class GenerateTab(QWidget):
         sg = QGridLayout(g_sampler)
         sg.setHorizontalSpacing(10)
         sg.setVerticalSpacing(6)
-        self.sampler_combo = QComboBox()
+        self.sampler_combo = _ComboBox()
         for s in SAMPLERS:
             self.sampler_combo.addItem(s, s)
         sg.addWidget(QLabel("DiT 求解器 Sampler"), 0, 0)
         sg.addWidget(self.sampler_combo, 0, 1)
-        self.steps_spin = QSpinBox()
+        self.steps_spin = _SpinBox()
         self.steps_spin.setRange(0, 100)
         self.steps_spin.setValue(0)
         self.steps_spin.setSpecialValueText("自动")
         self.steps_spin.setToolTip("0=自动（midpoint 16 区间=32 次前向；ab3 15 区间=16 次）")
         sg.addWidget(QLabel("求解步数 Steps"), 0, 2)
         sg.addWidget(self.steps_spin, 0, 3)
-        self.context_spin = QSpinBox()
+        self.context_spin = _SpinBox()
         self.context_spin.setRange(512, 16384)
         self.context_spin.setSingleStep(512)
         self.context_spin.setValue(4096)
@@ -663,7 +691,7 @@ class GenerateTab(QWidget):
             "流式需要 LM 与 DiT/解码器同时驻留（约 10 GiB 权重），实测显存峰值约 18 GiB；吃紧就关闭。"
         )
         ov.addWidget(self.streaming_check, 1, 0, 1, 3)
-        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider = _Slider(Qt.Orientation.Horizontal)
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(80)
         self.volume_slider.setFixedWidth(140)
@@ -719,7 +747,7 @@ class GenerateTab(QWidget):
         self.play_stop_btn.setEnabled(False)
         self.play_stop_btn.setToolTip("停止播放")
         self.play_stop_btn.clicked.connect(self._on_play_stop)
-        self.play_slider = QSlider(Qt.Orientation.Horizontal)
+        self.play_slider = _Slider(Qt.Orientation.Horizontal)
         self.play_slider.setRange(0, 10000)
         self.play_slider.setValue(0)
         self.play_slider.setEnabled(False)
@@ -848,7 +876,7 @@ class GenerateTab(QWidget):
             "max_duration": float(self.max_duration_spin.value()) if self.use_max_duration.isChecked() else None,
             "abc": abc,
             "bpm": float(self.bpm_spin.value()) if self.use_bpm.isChecked() else None,
-            "keyscale": self.keyscale_edit.text().strip() or None if self.use_keyscale.isChecked() else None,
+            "keyscale": self.keyscale_combo.currentText() if self.use_keyscale.isChecked() else None,
             "timesignature": self.timesig_combo.currentText().strip() or None if self.use_timesig.isChecked() else None,
             "language": language,
             "score": score_text,
@@ -1143,14 +1171,14 @@ class TranscribeTab(QWidget):
         grid = QGridLayout(g_par)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(6)
-        self.preset_combo = QComboBox()
+        self.preset_combo = _ComboBox()
         self.preset_combo.addItem("default（重叠 200s，前瞻 100s）", "default")
         self.preset_combo.addItem("paper（重叠 100s，前瞻 0s）", "paper")
         grid.addWidget(QLabel("窗口预设 Preset"), 0, 0)
         grid.addWidget(self.preset_combo, 0, 1, 1, 3)
 
         self.use_max_seconds = QCheckBox("只转前 N 秒")
-        self.max_seconds_spin = QDoubleSpinBox()
+        self.max_seconds_spin = _DoubleSpinBox()
         self.max_seconds_spin.setRange(1.0, 36000.0)
         self.max_seconds_spin.setDecimals(1)
         self.max_seconds_spin.setValue(60.0)
@@ -1161,7 +1189,7 @@ class TranscribeTab(QWidget):
         grid.addWidget(self.max_seconds_spin, 1, 1)
 
         self.use_overlap = QCheckBox("覆盖重叠 Overlap")
-        self.overlap_spin = QDoubleSpinBox()
+        self.overlap_spin = _DoubleSpinBox()
         self.overlap_spin.setRange(0.0, 299.0)
         self.overlap_spin.setDecimals(1)
         self.overlap_spin.setValue(200.0)
@@ -1172,7 +1200,7 @@ class TranscribeTab(QWidget):
         grid.addWidget(self.overlap_spin, 1, 3)
 
         self.use_lookahead = QCheckBox("覆盖前瞻 Lookahead")
-        self.lookahead_spin = QDoubleSpinBox()
+        self.lookahead_spin = _DoubleSpinBox()
         self.lookahead_spin.setRange(0.0, 299.0)
         self.lookahead_spin.setDecimals(1)
         self.lookahead_spin.setValue(100.0)
@@ -1201,12 +1229,12 @@ class TranscribeTab(QWidget):
         pv.addWidget(self.prompt_downbeat, 0, 1)
         pv.addWidget(self.prompt_structure, 1, 0)
         pv.addWidget(self.prompt_key, 1, 1)
-        self.chord_combo = QComboBox()
+        self.chord_combo = _ComboBox()
         for label, value in PROMPT_CHOICES_CHORD:
             self.chord_combo.addItem(label, value)
         pv.addWidget(QLabel("和弦任务"), 2, 0)
         pv.addWidget(self.chord_combo, 2, 1)
-        self.melody_combo = QComboBox()
+        self.melody_combo = _ComboBox()
         for label, value in PROMPT_CHOICES_MELODY:
             self.melody_combo.addItem(label, value)
         pv.addWidget(QLabel("旋律任务"), 3, 0)
@@ -1592,13 +1620,13 @@ class SettingsTab(QWidget):
 
         g_def = QGroupBox("默认参数")
         df = QGridLayout(g_def)
-        self.default_sampler = QComboBox()
+        self.default_sampler = _ComboBox()
         for s in SAMPLERS:
             self.default_sampler.addItem(s, s)
-        self.default_steps = QSpinBox()
+        self.default_steps = _SpinBox()
         self.default_steps.setRange(0, 100)
         self.default_steps.setSpecialValueText("自动")
-        self.default_context = QSpinBox()
+        self.default_context = _SpinBox()
         self.default_context.setRange(512, 16384)
         self.default_context.setSingleStep(512)
         self.default_context.setValue(4096)
