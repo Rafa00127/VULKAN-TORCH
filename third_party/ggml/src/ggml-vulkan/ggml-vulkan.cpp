@@ -3770,6 +3770,7 @@ static bool ggml_vk_conv1d_op_supported(const vk_device & device,
 static vk_c1d_shapes ggml_vk_c1d_select_shape(const vk_device & device,
                                               uint32_t OC, uint32_t K, uint32_t T_out,
                                               uint32_t groups = 1) {
+    (void) device;
     if (const char * e = getenv("VT_VK_CONV1D_TILE")) {
         const std::string t = e;
         if (t == "128x128") return C1D_128x128;
@@ -3781,18 +3782,13 @@ static vk_c1d_shapes ggml_vk_c1d_select_shape(const vk_device & device,
         if (t == "32x128")  return C1D_32x128;
         if (t == "16x128")  return C1D_16x128;
     }
-    // Grouped conv: the per-group OC is small (PCE: OC_g=48, K=128, T_out=380) and
-    // the grid already has `groups` times more workgroups, so use the narrow OC tiles:
-    // measured 16x128 0.70 ms vs 64x64 1.01 ms at T_out=380, and 16x256 1.27 ms vs
-    // 16x128 1.56 ms at T_out=1025 (RX 7900 XTX, f32 weights).
+    // Grouped conv: the per-group OC is small (PCE: OC_g=48, K=128) and the grid
+    // already has `groups` times more workgroups. 16x256 is the best tile on all
+    // three measured PCE lengths (T_out 190: 0.221 vs 0.315 ms for 16x128;
+    // T_out 380: 0.443 vs 0.522; T_out 1025: 1.239 vs 1.722; split-K off).
     if (groups > 1 && OC <= 64) {
-        return T_out >= 512 ? C1D_16x256 : C1D_16x128;
+        return C1D_16x256;
     }
-    // Grid-aware selection (RX 7900 XTX single-node/dependency-chain sweep, 49
-    // shapes, .crush/tmp/sweep_tiles.py; geomean regret 1.008, worst 1.08):
-    // the old OC/K/T_out rule ignored the number of workgroups and picked
-    // 128x128 or 64x256 for small-T shapes, leaving 4-48 of 96 CUs busy
-    // (e.g. T=190 768->768 K3: 128x128 181 us -> 64x64 73 us, 2.5x).
     if (OC <= 16) {
         return T_out >= 128 ? C1D_16x256 : C1D_16x128;
     }
@@ -3800,43 +3796,31 @@ static vk_c1d_shapes ggml_vk_c1d_select_shape(const vk_device & device,
         return C1D_32x128;
     }
     if (OC <= 64) {
-        // 64x256 only pays off once T_out gives several waves and K > 1
-        // (K=1 at 64 channels: 64x256 21 us vs 64x64 9 us).
+        // 64x256 only pays off once T_out gives several waves; at T_out 16384
+        // 96->48 it measures 0.0243 ms vs 0.0273 (64x64) / 0.0343 (128x128).
         return (T_out >= 1024 && K >= 2) ? C1D_64x256 : C1D_64x64;
     }
-    // 128x128 has the best weight reuse but needs enough workgroups to fill at
-    // least ~1.5 waves; otherwise 64x64 (more WGs, less wave tail) wins.
-    const uint32_t cores = device != nullptr && device->shader_core_count != 0
-                               ? device->shader_core_count : 96u;
-    const uint32_t wg128 = groups * CEIL_DIV(OC, 128u) * CEIL_DIV(T_out, 128u);
-    if (wg128 >= (3u * cores) / 2u) {
-        return C1D_128x128;
-    }
-    return C1D_64x64;
+    // OC > 64: 128x128 wins on every measured shape (13-shape tile sweep,
+    // .crush/tmp/verify8f/sweep_c1d_tile.py: beats the previous grid-aware 64x64
+    // fallback by 5-90%, e.g. T=1024 512->512 K3 0.041 vs 0.052 and
+    // T=4096 768->384 K4 0.185 vs 0.288 ms).
+    return C1D_128x128;
 }
 
-// Split-K for conv1d: the output grid is only groups*OC_blocks*T_blocks
-// workgroups, which leaves most of the GPU idle for small T_out / OC (e.g.
-// encode 768->768 K=3 T=190 is 36 WGs on 96 CUs) or leaves a partial last
-// wave (e.g. 144 WGs = 1.5 waves). The reduction space is the number of
-// BS_IC input-channel blocks; the SPLIT_K shader variant reduces a contiguous
-// slice of them per workgroup and writes an fp32 partial [split_k, OC*T_out],
-// then pipeline_matmul_split_k_reduce sums the partials (and adds the bias, if
-// fused). Shapes whose grid is an exact multiple of the core count (already
-// balanced whole waves) or that are already huge keep split_k == 1, i.e. the
-// unsplit shader (no runtime branch in the hot loop).
-// Cost model fitted to single-node perf-timestamp sweeps (bench_conv_splitk.py,
-// 12 shapes x ~8 splits): waves = ceil(tiles*sk/cores), per-wave cost =
-// icb_per*K, 0.7x efficiency when >= 2 workgroups per CU fill the latency
-// hiding, plus the reduce pass (~4 bytes * ne * sk).
-// Tuning overrides: VT_VK_CONV1D_SPLITK=<n> forces a split count,
-// VT_VK_NO_CONV_SPLITK=1 disables, VT_VK_DEBUG_CONV_SK=1 logs the choice.
+// Conv1d split-K is kept only as an explicit tuning override
+// (VT_VK_CONV1D_SPLITK=<n>). The previous automatic cost model split far too
+// aggressively (up to split_k = num_icb: e.g. split_k=16 for 1024x512->256 K15,
+// split_k=2 for 1024x512->512 K3) whose fp32 partials + reduce pass cost more
+// than the workgroups it filled: in the 8-shape x 6-split sweep with the
+// 128x128 tile (sweep_c1d_sk.py) and the 3 PCE grouped shapes, every forced
+// split was slower than split_k=1 (sk=1 wins 8/8 and 3/3), so the default is
+// the unsplit shader. VT_VK_DEBUG_CONV_SK=1 logs the choice.
 static uint32_t ggml_vk_c1d_guess_split_k(ggml_backend_vk_context * ctx,
                                           vk_c1d_shapes shape,
                                           uint32_t OC_g, uint32_t IC_g,
                                           uint32_t K, uint32_t T_out, uint32_t groups) {
-    const char * env_nosk = getenv("VT_VK_NO_CONV_SPLITK");
-    if (env_nosk != nullptr && env_nosk[0] != '0' && env_nosk[0] != 0) {
+    const char * env_sk = getenv("VT_VK_CONV1D_SPLITK");
+    if (env_sk == nullptr || env_sk[0] == 0) {
         return 1;
     }
 
@@ -3845,54 +3829,17 @@ static uint32_t ggml_vk_c1d_guess_split_k(ggml_backend_vk_context * ctx,
     const uint32_t bs_ic = sg64 ? bs.IC : bs.IC32;
     const uint32_t num_icb = CEIL_DIV(IC_g, bs_ic);
     const uint32_t t_blocks = CEIL_DIV(T_out, bs.T);
-    const uint32_t oc_blocks = CEIL_DIV(OC_g, bs.OC);
     // The split variant uses grid.z for the split id, so the T dimension must fit in grid.y.
     if (t_blocks > 512 || num_icb < 2) {
         return 1;
     }
-    const uint32_t cores = ctx->device->shader_core_count != 0 ? ctx->device->shader_core_count : 96u;
-    const uint64_t tiles = (uint64_t) groups * oc_blocks * t_blocks;
-
-    uint32_t split_k = 1;
-    const char * env_sk = getenv("VT_VK_CONV1D_SPLITK");
-    if (env_sk != nullptr && env_sk[0] != 0) {
-        split_k = std::max(1u, (uint32_t) atoi(env_sk));
-        split_k = std::min(split_k, num_icb);
-    } else if (tiles % cores != 0) {
-        // Exact whole waves (e.g. 96, 192, 384 tiles on 96 CUs) are already
-        // balanced; splitting those measured neutral-to-slower (and one
-        // 96-tile shape was 20% slower at sk=2/4).
-        const double ne = (double) (uint64_t) groups * OC_g * T_out; // output elements
-        uint32_t best_sk = 1;
-        double best_score = 1e300;
-        for (uint32_t sk = 1; sk <= std::min(num_icb, 32u); ++sk) {
-            const uint32_t icb_per = CEIL_DIV(num_icb, sk);
-            if (sk > 1 && icb_per * (sk - 1) >= num_icb) {
-                continue; // last split would be empty (wasted workgroup)
-            }
-            const uint64_t wg = tiles * sk;
-            const uint32_t waves = (uint32_t) CEIL_DIV(wg, (uint64_t) cores);
-            const double eff = (wg >= 2ull * cores) ? 0.7 : 1.0;
-            const double score = (double) waves * (double) icb_per * (double) K * eff
-                               + 0.003 * (double) (sk + 1) * ne / 1000.0;
-            if (score < best_score) {
-                best_score = score;
-                best_sk = sk;
-            }
-        }
-        split_k = best_sk;
-    }
+    uint32_t split_k = std::max(1u, (uint32_t) atoi(env_sk));
     split_k = std::min(split_k, num_icb);
-    if (split_k < 1) {
-        split_k = 1;
-    }
-
     if (getenv("VT_VK_DEBUG_CONV_SK") != nullptr) {
         std::cerr << "CONV1D_SPLITK: shape=" << (uint32_t) shape
                   << " OC_g=" << OC_g << " IC_g=" << IC_g << " K=" << K
                   << " T_out=" << T_out << " groups=" << groups
-                  << " tiles=" << tiles << " num_icb=" << num_icb
-                  << " split_k=" << split_k << std::endl;
+                  << " num_icb=" << num_icb << " split_k=" << split_k << std::endl;
     }
     return split_k;
 }
@@ -10530,25 +10477,43 @@ static uint32_t vk_conv_cm1_crs(vk_conv_shapes s) {
     }
 }
 
-// Joint tile + split-K selection for the cm1 conv2d kernel (P11).
-// The grid is ceil(K/BS_K) * ceil(NPQ/BS_NPQ) workgroups; for small output maps
-// and/or small OC this leaves most CUs idle (e.g. 9x9 256->64 @48x232 is 44
-// workgroups with the 64x256 tile). Split-K slices the CRS reduction blocks;
-// each WG writes an fp32 partial [split, K*NPQ], summed by
-// pipeline_matmul_split_k_reduce.
-// Cost model fitted to single-node perf-timestamp sweeps (bench_conv2d_tiles.py --ts):
+// Tile rule for the cm1 conv2d kernel, calibrated on the 22-shape batch sweep
+// (.crush/tmp/verify8f/sweep_c2d_tile.py + bench_conv.py, RX 7900 XTX):
+//   OC > 64     -> 128x128 (best on 14/16 shapes; the previous "grid >= cores/2
+//                  else 64x32" fallback picked 64x32 for small output maps and
+//                  lost up to 1.8x, e.g. 3x3 128->128 @64x64 0.0296 vs 0.0508 ms)
+//   OC 33..64   -> 64x256 once the output map gives >= 4 tiles (NPQ >= 1024),
+//                  else 64x32 (3x3 64->64 @16x16: 0.0083 vs 0.0090 ms for 64x256)
+//   OC <= 32    -> 32x256 when it fills >= 24 workgroups, else 64x32
+static vk_conv_shapes ggml_vk_conv2d_select_tile_cm1(uint32_t K, uint32_t NPQ) {
+    if (K > 64) {
+        return CONV_SHAPE_128x128;
+    }
+    if (K > 32) {
+        return NPQ >= 1024 ? CONV_SHAPE_64x256 : CONV_SHAPE_64x32;
+    }
+    const uint32_t tiles_32x256 = CEIL_DIV(K, 32) * CEIL_DIV(NPQ, 256);
+    return tiles_32x256 >= 24 ? CONV_SHAPE_32x256 : CONV_SHAPE_64x32;
+}
+
+// cm1 conv2d tile + split-K selection.
+//
+// Default: calibrated tile rule above, no split-K. Split-K (P11) is opt-in via
+// VT_VK_CONV2D_SPLITK=<n> because in the batch sweep it lost to split_k=1 on
+// 20/22 shapes (3x3 64->64 @16x16 0.0190 vs 0.0075 ms; 9x9 256->128 @48x232
+// 1.19 vs 0.99 ms) while the joint cost model also mis-picked tiles
+// (geomean 0.86x vs the previous selector, 0.95x with split off).
+//
+// Opt-in (VT_VK_CONV2D_SPLITK=<n>): the P11 joint model below, which sweeps all
+// 5 tiles x split_k for the given forced count:
 //   cost = waves * crs_per * (BS_K*BS_NPQ*BS_CRS) / eff_tile * eff_co
 //        + 0.85 * (sk+1) * K * NPQ          (reduce pass, fp32 partials)
 // with waves = ceil(tiles*sk/cores), crs_per = ceil(ceil(CRS/BS_CRS)/sk),
-// eff_tile = per-tile throughput relative to 128x128 (measured: 128x128 1.0,
-// 64x256 0.89, 64x128 0.82, 32x256 0.56, 64x32 0.48) and eff_co = 0.72 when
-// waves >= 2 (a second workgroup per CU hides load latency; single-node
-// measurements show ~1.4x better throughput from 1 to 2+ waves) else 1.0.
-// Note: this is a *latency* model (one conv op at a time, like a model graph),
-// not a saturated-throughput model (independent copies mask the grid effect).
-// Split is only considered when tiles < cores (fills idle CUs). Forced env:
-// VT_VK_CONV_TILE=<tile> pins the tile (split still chosen), VT_VK_CONV2D_SPLITK=<n>
-// forces the split count, VT_VK_NO_CONV2D_SPLITK=1 disables, VT_VK_DEBUG_CONV2D_SK=1 logs.
+// eff_tile = 128x128 1.0, 64x256 0.89, 64x128 0.82, 32x256 0.56, 64x32 0.48,
+// eff_co = 0.72 when waves >= 2 else 1.0.
+// Env: VT_VK_CONV_TILE=<tile> pins the tile, VT_VK_CONV2D_SPLITK=<n> enables the
+// joint model with that split count, VT_VK_NO_CONV2D_SPLITK=1 disables splitting
+// in the joint model, VT_VK_DEBUG_CONV2D_SK=1 logs the choice.
 static vk_conv_shapes ggml_vk_conv2d_select_shape_split(ggml_backend_vk_context * ctx,
                                                         uint32_t K, uint32_t NPQ, uint32_t CRS,
                                                         uint32_t & out_split_k) {
@@ -10570,6 +10535,17 @@ static vk_conv_shapes ggml_vk_conv2d_select_shape_split(ggml_backend_vk_context 
     const bool no_split = env_nosk != nullptr && env_nosk[0] != '0' && env_nosk[0] != 0;
     const char * env_sk = getenv("VT_VK_CONV2D_SPLITK");
     const uint32_t forced_sk = (env_sk != nullptr && env_sk[0] != 0) ? std::max(1u, (uint32_t) atoi(env_sk)) : 0u;
+
+    if (forced_sk == 0 || no_split) {
+        // default path: calibrated tile, no split-K
+        out_split_k = 1;
+        vk_conv_shapes shape = force_shape ? forced : ggml_vk_conv2d_select_tile_cm1(K, NPQ);
+        if (getenv("VT_VK_DEBUG_CONV2D_SK") != nullptr) {
+            std::cerr << "CONV2D_SPLITK: K=" << K << " NPQ=" << NPQ << " CRS=" << CRS
+                      << " shape=" << (uint32_t) shape << " split_k=1 (default)" << std::endl;
+        }
+        return shape;
+    }
 
     vk_conv_shapes best_shape = CONV_SHAPE_64x32;
     uint32_t best_sk = 1;
