@@ -6602,10 +6602,13 @@ static vk_device ggml_vk_get_device(size_t idx) {
 
         // Shaders
         // Disable matmul tile sizes early if performance low or not supported
-        // The large (128x128) matmul tile was disabled on the AMD proprietary
-        // driver due to an old workaround; on RDNA3 KHR_coopmat it is the
-        // fastest tile. Allow it unless explicitly disabled for A/B testing.
-        const bool allow_mm_l_amd_prop = getenv("VT_VK_NO_MM_L") == nullptr;
+        // The large (128x128) matmul tile stays disabled on the AMD proprietary
+        // driver: measured on RX 7900 XTX (KHR_coopmat, no coopmat2), the medium
+        // (64x64) tile beats it on every GEMM shape we run -- lm prefill
+        // (3068x2048x2048), DiT (915x2048x6144: 37 vs 12 TF), MERT
+        // (1024x1024x4096: 9.4 vs 7.1 TF) -- so the old workaround was right.
+        // VT_VK_ALLOW_MM_L=1 re-enables it for A/B testing.
+        const bool allow_mm_l_amd_prop = getenv("VT_VK_ALLOW_MM_L") != nullptr;
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             switch (device->vendor_id) {
 #ifndef GGML_VULKAN_RUN_TESTS
