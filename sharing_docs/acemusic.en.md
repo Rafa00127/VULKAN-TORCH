@@ -162,7 +162,7 @@ Four tabs:
 
 - **Generate**: every generation parameter (caption, **Plan Caption override** (optional; locks the description
   the plan may rewrite, with 「复制主 Caption」/「清空」 buttons and a 「同步替换后续提示词」 checkbox), lyrics/file,
-  duration/auto, max-duration, bpm, key (drop-down: 12 roots x major/minor), timesignature, language, seed, abc, score file/editor, semitone +
+  duration/auto, max-duration, bpm, key (drop-down: 12 roots x major/minor, or type a custom key), timesignature, language, seed, abc, score file/editor, semitone +
   vocal-octave transposition with preview, sampler, steps, context, per-stage sampling JSON, output WAV) with
   live log and plan/score preview on the right.
   - **The mouse wheel never edits values**: seed, duration, bpm, semitone/octave, steps, context and every other spin box, combo box and slider ignore the wheel -- scrolling with the cursor over them only scrolls the form. Values are still editable by typing, the arrow keys or the drop-down list.

@@ -153,7 +153,7 @@ python -m acemusic_vt.gui
 四个页签：
 
 - **生成歌曲**：全部生成参数（caption、**Plan Caption 覆盖**（可选，锁定 plan 改写后的描述；旁边「复制主 Caption」
-  「清空」+「同步替换后续提示词」）、歌词/文件、duration/自动、max-duration、bpm、指定调性（下拉选择 12 根音 × 大/小调）、timesignature、
+  「清空」+「同步替换后续提示词」）、歌词/文件、duration/自动、max-duration、bpm、指定调性（下拉选择 12 根音 × 大/小调，也可直接输入其它调性）、timesignature、
   language、seed、abc、score 文件/编辑框、`移调`半音与人声八度及预览、sampler、steps、context、分阶段采样 JSON、
   输出 WAV），右侧实时日志与 plan/乐谱预览。生成完成后显示 plan/ABC/元数据，可打开输出文件夹。
   - **鼠标滚轮不改数值**：随机种子、时长、BPM、移调/八度、steps、context 等数字框与所有下拉框、滑条都忽略了鼠标滚轮——光标停在上面滚动时只会滚动页面，不会误改数值；数值仍可用键盘输入、上下箭头或点开下拉框选择。

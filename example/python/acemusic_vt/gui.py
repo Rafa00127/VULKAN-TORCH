@@ -560,7 +560,13 @@ class GenerateTab(QWidget):
         self.use_keyscale = QCheckBox("指定调性")
         self.keyscale_combo = _ComboBox()
         self.keyscale_combo.addItems(KEYSCALES)
-        self.keyscale_combo.setToolTip("下拉选择调性（12 个根音 × 大调/小调），写入 plan 的 keyscale，如 C major / F# minor")
+        # Editable so a key outside the 24-item list can still be typed (e.g. "D dorian");
+        # the typed text is what collect_params() sends as keyscale.
+        self.keyscale_combo.setEditable(True)
+        self.keyscale_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.keyscale_combo.setToolTip(
+            "下拉选择调性（12 个根音 × 大调/小调），也可直接输入其它调性；写入 plan 的 keyscale，如 C major / F# minor"
+        )
         self.keyscale_combo.setEnabled(False)
         self.use_keyscale.toggled.connect(self.keyscale_combo.setEnabled)
         grid.addWidget(self.use_keyscale, 1, 2)
@@ -876,7 +882,8 @@ class GenerateTab(QWidget):
             "max_duration": float(self.max_duration_spin.value()) if self.use_max_duration.isChecked() else None,
             "abc": abc,
             "bpm": float(self.bpm_spin.value()) if self.use_bpm.isChecked() else None,
-            "keyscale": self.keyscale_combo.currentText() if self.use_keyscale.isChecked() else None,
+            "keyscale": (self.keyscale_combo.currentText().strip() or None)
+            if self.use_keyscale.isChecked() else None,
             "timesignature": self.timesig_combo.currentText().strip() or None if self.use_timesig.isChecked() else None,
             "language": language,
             "score": score_text,
