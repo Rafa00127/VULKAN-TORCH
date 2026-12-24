@@ -2,7 +2,7 @@
 
 **🌏 Language / 语言:** [中文](example-models.md) · **English**
 
-The repo ports five models (two TTS, two OCR, one ASR) using
+The repo ports six models (three TTS, two OCR, one ASR) using
 [vulkantorch / VulkanTorch.Net](../README.en.md). Each gets one short paragraph and the
 findings here; **the details live in each model's own md**.
 
@@ -10,11 +10,27 @@ findings here; **the details live in each model's own md**.
 
 | Model | Ported in | Details |
 |---|---|---|
+| Ming-3.0-tts-tiny — 7.9B MoE (1.3B active) 44.1 kHz streaming TTS | C# + Python | [ming_tts.en.md](ming_tts.en.md) |
 | HiggsTTS v3 — a 4B TTS | C# + Python | [higgstts.en.md](higgstts.en.md) |
 | IndexTTS 2.5 — zero-shot cloning + emotion | C# | [indextts.en.md](indextts.en.md) |
 | PP-OCRv6 — text detection + recognition | Python | [paddleocr.en.md](paddleocr.en.md) |
 | PaddleOCR-VL 1.8 — whole-page OCR / tables / formulas / spotting | Python | [paddleocrvl.en.md](paddleocrvl.en.md) |
 | Cohere Transcribe 2.0 — 14-language ASR + word/sentence timestamps | Python | [cohere_asr.en.md](cohere_asr.en.md) |
+
+---
+
+## Ming-3.0-tts-tiny
+
+> - **Details** — **[ming_tts.en.md](ming_tts.en.md)**
+> - **Weights** — [NeemaShioSe/Ming-3.0-TTS.gguf](https://huggingface.co/NeemaShioSe/Ming-3.0-TTS.gguf/tree/main) (`q8_0_all` 9.33 GB / `q8_0` 10.35 GB, single-file self-contained)
+> - **Upstream** — [inclusionAI/Ming-3.0-tts](https://github.com/inclusionAI/Ming-3.0-tts)
+
+A 7.9B total / 1.3B active hybrid MoE TTS (18× KDA + 6× MLA + 128-top8 MoE + 16-layer Flow-DiT + 44.1 kHz AudioVAE + CAM++),
+ported primarily in C# ([`example/CSharp/MingTtsSharp/`](../example/CSharp/MingTtsSharp/) / `MingTts.Net/`, fully self-contained with zero Python/ONNX dependencies) alongside Python ([`example/python/ming_tts_vt/`](../example/python/ming_tts_vt/)).
+Supports all 10 upstream tasks (zero-shot cloning, voice design, dialects, emotions, inline paralinguistic tags, multi-speaker podcasts, etc.).
+
+On RX 7900 XTX (`q8_0_all`), single-stream runs at **RTF 0.237–0.243 (~4.2× real time)** with **170 ms** in-process streaming TTFA (~200 ms over HTTP OpenAI PCM streaming; streaming vs batch decode `cos = 0.9999996`).
+With built-in **Continuous Batching** (lockstep batched Backbone + fused 10-step Flow-DiT + Aggregator), 8-way streaming reaches **16.22× RT (effective RTF 0.062)** and 16-way reaches **17.00× RT**.
 
 ---
 

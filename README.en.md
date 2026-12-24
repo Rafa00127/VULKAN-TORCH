@@ -213,7 +213,7 @@ For the long-audio synth above (~550 frames / 21.5 s audio), the RTFs: **C++ 0.2
 
 ## Example Models
 
-Five model ports (two TTS + two OCR + one ASR) — the code lives in `example/`, the docs in
+Six model ports (three TTS + two OCR + one ASR) — the code lives in `example/`, the docs in
 `sharing_docs/`:
 
 → **[sharing_docs/example-models.en.md](sharing_docs/example-models.en.md)** — overview (summary,
@@ -221,6 +221,7 @@ speed, weight downloads)
 
 | Model | Language | Details |
 |---|---|---|
+| Ming-3.0-tts-tiny | C# + Python | [sharing_docs/ming_tts.en.md](sharing_docs/ming_tts.en.md) |
 | HiggsTTS v3 | C# + Python | [sharing_docs/higgstts.en.md](sharing_docs/higgstts.en.md) |
 | IndexTTS 2.5 | C# | [sharing_docs/indextts.en.md](sharing_docs/indextts.en.md) |
 | PP-OCRv6 | Python | [sharing_docs/paddleocr.en.md](sharing_docs/paddleocr.en.md) |

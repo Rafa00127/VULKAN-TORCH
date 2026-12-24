@@ -212,12 +212,13 @@ c++版higgstts在本项目中就不重复造轮子了，直接用[这个项目](
 
 ## 示例模型
 
-五个模型（两个 TTS + 两个 OCR + 一个 ASR）的移植，代码在 `example/`，文档在 `sharing_docs/`：
+六个模型（三个 TTS + 两个 OCR + 一个 ASR）的移植，代码在 `example/`，文档在 `sharing_docs/`：
 
 → **[sharing_docs/example-models.md](sharing_docs/example-models.md)** —— 总览（简介、速度、权重下载）
 
 | 模型 | 语言 | 详细 |
 |---|---|---|
+| Ming-3.0-tts-tiny | C# + Python | [sharing_docs/ming_tts.md](sharing_docs/ming_tts.md) |
 | HiggsTTS v3 | C# + Python | [sharing_docs/higgstts.md](sharing_docs/higgstts.md) |
 | IndexTTS 2.5 | C# | [sharing_docs/indextts.md](sharing_docs/indextts.md) |
 | PP-OCRv6 | Python | [sharing_docs/paddleocr.md](sharing_docs/paddleocr.md) |

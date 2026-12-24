@@ -2,18 +2,34 @@
 
 **🌏 Language / 语言:** **中文** · [English](example-models.en.md)
 
-仓库里用 [vulkantorch / VulkanTorch.Net](../README.md) 移植了五个模型（两个 TTS、两个 OCR、一个 ASR）。
+仓库里用 [vulkantorch / VulkanTorch.Net](../README.md) 移植了六个模型（三个 TTS、两个 OCR、一个 ASR）。
 这里每个只写一段简介和结论，**详细内容在各自的 md 里**。
 
 ## 目录
 
 | 模型 | 移植的语言 | 详细 |
 |---|---|---|
+| Ming-3.0-tts-tiny — 7.9B MoE (1.3B 激活) 44.1 kHz 流式 TTS | C# + Python | [ming_tts.md](ming_tts.md) |
 | HiggsTTS v3 — 4B TTS | C# + Python | [higgstts.md](higgstts.md) |
 | IndexTTS 2.5 — 零样本克隆 + 情绪 | C# | [indextts.md](indextts.md) |
 | PP-OCRv6 — 文本检测 + 识别 | Python | [paddleocr.md](paddleocr.md) |
 | PaddleOCR-VL 1.8 — 整页 OCR / 表格 / 公式 / 出框 | Python | [paddleocrvl.md](paddleocrvl.md) |
 | Cohere Transcribe 2.0 — 14 语言 ASR + 词/句级时间戳 | Python | [cohere_asr.md](cohere_asr.md) |
+
+---
+
+## Ming-3.0-tts-tiny
+
+> - **详细文档** —— **[ming_tts.md](ming_tts.md)**
+> - **权重** —— [NeemaShioSe/Ming-3.0-TTS.gguf](https://huggingface.co/NeemaShioSe/Ming-3.0-TTS.gguf/tree/main)（`q8_0_all` 9.33 GB / `q8_0` 10.35 GB，单文件自包含）
+> - **上游** —— [inclusionAI/Ming-3.0-tts](https://github.com/inclusionAI/Ming-3.0-tts)
+
+7.9B 总参 / 1.3B 激活的混合 MoE TTS（18 层 KDA + 6 层 MLA + 128 选 8 MoE + 16 层 Flow-DiT + 44.1 kHz AudioVAE + CAM++），
+C# 主力实现（[`example/CSharp/MingTtsSharp/`](../example/CSharp/MingTtsSharp/) / `MingTts.Net/`，全自包含零 Python/ONNX 依赖）与 Python 实现（[`example/python/ming_tts_vt/`](../example/python/ming_tts_vt/)）。
+支持全部 10 种官方任务（零样本克隆、文本捏音色、方言、情绪、副语言标签、多说话人播客等）。
+
+RX 7900 XTX 上 `q8_0_all` 单流 **RTF 0.237–0.243（~4.2× 实时）**、库内流式首包 **170 ms**（HTTP OpenAI 流式 ~200 ms，流式与 Batch 解码 `cos = 0.9999996`）；
+内置 **Continuous Batching**（Backbone + 融合 10 步 Flow-DiT + Aggregator 锁步合批），8 路流式吞吐达 **16.22× RT（等效 RTF 0.062）**，16 路达 **17.00× RT**。
 
 ---
 
