@@ -1023,6 +1023,7 @@ void process_shaders() {
     string_to_spv("snake_beta_f32", "snake_beta.comp", {});
     string_to_spv("d2s_crop_add_f32", "d2s_crop_add.comp", {});
     string_to_spv("rms_norm_gated_f32", "rms_norm_gated.comp", {});
+    string_to_spv("moe_group_topk_f32", "moe_group_topk.comp", {});
 
     string_to_spv("pool2d_f32", "pool2d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 

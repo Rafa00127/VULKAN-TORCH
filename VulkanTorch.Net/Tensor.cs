@@ -72,34 +72,63 @@ public sealed class Tensor
     public override string ToString() => $"Tensor(shape=[{string.Join(", ", Shape)}])";
 }
 
-public static class TensorExtensions
+public static unsafe class TensorExtensions
 {
-    /// <summary>Materialize an F32 tensor to a float[] (computes the graph if needed).</summary>
+    /// <summary>Materialize an F32 tensor directly into a float[] (zero intermediate byte[] copy).</summary>
     public static float[] ToFloats(this Tensor t, Graph g)
     {
-        var bytes = t.ToBytes(g);
         var f = new float[t.Numel];
-        Buffer.BlockCopy(bytes, 0, f, 0, bytes.Length);
+        ReadInto(t, g, f.AsSpan());
         return f;
     }
 
     public static int[] ToInts(this Tensor t, Graph g)
     {
-        var bytes = t.ToBytes(g);
         var v = new int[t.Numel];
-        Buffer.BlockCopy(bytes, 0, v, 0, bytes.Length);
+        ReadInto(t, g, v.AsSpan());
         return v;
     }
 
     public static byte[] ToBytes(this Tensor t, Graph g)
     {
-        var buf = new byte[t.Numel * 4];
-        var pin = GCHandle.Alloc(buf, GCHandleType.Pinned);
-        try
-        {
-            VtError.Ok(Native.vt_graph_to_bytes(g.Handle, t.Handle, pin.AddrOfPinnedObject(), (UIntPtr)buf.Length), "Tensor.ToBytes");
-        }
-        finally { pin.Free(); }
+        var buf = new byte[t.NBytes];
+        ReadInto(t, g, buf.AsSpan());
         return buf;
+    }
+
+    public static void ReadInto(this Tensor t, Graph g, Span<byte> dst)
+    {
+        fixed (byte* p = dst)
+            VtError.Ok(Native.vt_graph_to_bytes(g.Handle, t.Handle, (IntPtr)p, (UIntPtr)dst.Length), "Tensor.ReadInto");
+    }
+
+    public static void ReadInto(this Tensor t, Graph g, Span<float> dst)
+    {
+        fixed (float* p = dst)
+            VtError.Ok(Native.vt_graph_to_bytes(g.Handle, t.Handle, (IntPtr)p, (UIntPtr)(dst.Length * sizeof(float))), "Tensor.ReadInto");
+    }
+
+    public static void ReadInto(this Tensor t, Graph g, Span<int> dst)
+    {
+        fixed (int* p = dst)
+            VtError.Ok(Native.vt_graph_to_bytes(g.Handle, t.Handle, (IntPtr)p, (UIntPtr)(dst.Length * sizeof(int))), "Tensor.ReadInto");
+    }
+
+    public static void ReadAsync(this Tensor t, Graph g, Span<byte> dst)
+    {
+        fixed (byte* p = dst)
+            VtError.Ok(Native.vt_graph_read_async(g.Handle, t.Handle, (IntPtr)p, (UIntPtr)dst.Length), "Tensor.ReadAsync");
+    }
+
+    public static void ReadAsync(this Tensor t, Graph g, Span<float> dst)
+    {
+        fixed (float* p = dst)
+            VtError.Ok(Native.vt_graph_read_async(g.Handle, t.Handle, (IntPtr)p, (UIntPtr)(dst.Length * sizeof(float))), "Tensor.ReadAsync");
+    }
+
+    public static void ReadAsync(this Tensor t, Graph g, Span<int> dst)
+    {
+        fixed (int* p = dst)
+            VtError.Ok(Native.vt_graph_read_async(g.Handle, t.Handle, (IntPtr)p, (UIntPtr)(dst.Length * sizeof(int))), "Tensor.ReadAsync");
     }
 }

@@ -228,14 +228,27 @@ def forward(x, w, mats):
 class LamaInpaint:
     _CACHE_MAX = 6
 
-    def __init__(self, rt=None, device=None, model_path=None):
-        self.rt = rt or mt.Runtime()
+    def __init__(self, rt=None, device=None, model_path=None, *, stream=None, shared_weights=None):
+        self.rt = stream or rt or mt.Runtime()
         self.dev = device or self.rt.gpu()
-        path = model_path or _paths.model_file(_paths.LAMA_GGUF)
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"LaMa model not found: {path}")
-        self.w = weights.Weights(path, self.dev, arena_bytes=1 << 30)
+        if shared_weights is not None:
+            self.w = shared_weights
+        else:
+            path = model_path or _paths.model_file(_paths.LAMA_GGUF)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"LaMa model not found: {path}")
+            self.w = weights.Weights(path, self.dev)
         self._cache = {}
+
+    def fork(self, stream):
+        """Return a new LamaInpaint bound to `stream`, sharing read-only GPU weights
+        with an independent per-stream static graph cache."""
+        clone = object.__new__(type(self))
+        clone.rt = stream
+        clone.dev = stream.gpu()
+        clone.w = self.w
+        clone._cache = {}
+        return clone
 
     def _build(self, shape):
         h, w = shape

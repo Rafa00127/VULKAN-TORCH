@@ -202,22 +202,49 @@ _REC_BUCKET = 0  # width bucketing off: padding perturbs the last CTC frames
 
 
 class MangaOcr:
-    def __init__(self, device=None, *, runtime=None, model_dir=None, det_path=None,
-                 rec_path=None, dict_path=None):
-        self.rt = runtime or mt.Runtime()
+    def __init__(self, device=None, *, runtime=None, stream=None, model_dir=None, det_path=None,
+                 rec_path=None, dict_path=None, shared_wdet=None, shared_wrec=None, chars=None):
+        self.rt = stream or runtime or mt.Runtime()
         self.dev = device or self.rt.gpu()
         d = model_dir or DEFAULT_DIR
         self._det_path = det_path or os.path.join(d, "manga_det.f32.gguf")
         self._rec_path = rec_path or os.path.join(d, "manga_rec.f32.gguf")
         self._dict_path = dict_path or os.path.join(d, "ppocrv6_dict.txt")
-        for p in (self._det_path, self._rec_path, self._dict_path):
-            if not os.path.isfile(p):
-                raise FileNotFoundError(f"Manga OCR model not found: {p}")
-        self.wdet = weights.Weights(self._det_path, self.dev, arena_bytes=1 << 30)
-        self.wrec = weights.Weights(self._rec_path, self.dev, arena_bytes=1 << 30)
-        with open(self._dict_path, encoding="utf-8") as f:
-            self.chars = f.read().splitlines()     # file has a trailing newline
+        if shared_wdet is not None:
+            self.wdet = shared_wdet
+        else:
+            if not os.path.isfile(self._det_path):
+                raise FileNotFoundError(f"Manga OCR model not found: {self._det_path}")
+            self.wdet = weights.Weights(self._det_path, self.dev)
+        if shared_wrec is not None:
+            self.wrec = shared_wrec
+        else:
+            if not os.path.isfile(self._rec_path):
+                raise FileNotFoundError(f"Manga OCR model not found: {self._rec_path}")
+            self.wrec = weights.Weights(self._rec_path, self.dev)
+        if chars is not None:
+            self.chars = chars
+        else:
+            if not os.path.isfile(self._dict_path):
+                raise FileNotFoundError(f"Manga OCR model not found: {self._dict_path}")
+            with open(self._dict_path, encoding="utf-8") as f:
+                self.chars = f.read().splitlines()     # file has a trailing newline
         self._cache = {}
+
+    def fork(self, stream):
+        """Return a new MangaOcr bound to `stream`, sharing read-only GPU weights
+        with an independent per-stream static graph cache."""
+        clone = object.__new__(type(self))
+        clone.rt = stream
+        clone.dev = stream.gpu()
+        clone._det_path = self._det_path
+        clone._rec_path = self._rec_path
+        clone._dict_path = self._dict_path
+        clone.wdet = self.wdet
+        clone.wrec = self.wrec
+        clone.chars = self.chars
+        clone._cache = {}
+        return clone
 
     _CACHE_MAX = 24
 

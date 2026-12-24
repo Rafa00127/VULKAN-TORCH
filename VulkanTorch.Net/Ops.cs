@@ -9,9 +9,8 @@ public static class Ops
     public const int F16 = 1;
 
     public static Tensor Matmul(Tensor a, Tensor b) => new(Native.vt_matmul(a.Handle, b.Handle));
-    /// <summary>Batched matmul over the leading PT dim: PT [h,M,K] @ PT [h,K,N] -> PT [h,M,N].</summary>
-    public static Tensor Bmm(Tensor a, Tensor b)
-        => new(Native.vt_mul_mat(Contiguous(Transpose(b)).Handle, Contiguous(a).Handle));
+    /// <summary>Batched matmul (2D/3D/4D with broadcast): PT [...,M,K] @ PT [...,K,N] -> PT [...,M,N].</summary>
+    public static Tensor Bmm(Tensor a, Tensor b) => new(Native.vt_bmm(a.Handle, b.Handle));
     public static Tensor MulMat(Tensor a, Tensor b) => new(Native.vt_mul_mat(a.Handle, b.Handle));
     public static Tensor Add(Tensor a, Tensor b) => new(Native.vt_add(a.Handle, b.Handle));
     public static Tensor Sub(Tensor a, Tensor b) => new(Native.vt_sub(a.Handle, b.Handle));
@@ -89,6 +88,13 @@ public static class Ops
         => new(Native.vt_upsample(a.Handle, scaleFactor, mode));
     public static Tensor Pad(Tensor a, int p0, int p1, int p2 = 0, int p3 = 0)
         => new(Native.vt_pad(a.Handle, p0, p1, p2, p3));
+    /// <summary>Asymmetric padding per ggml axis (0=innermost): left/right zero or circular padding. Runs natively on Vulkan.</summary>
+    public static Tensor PadExt(Tensor a, int lp0, int rp0, int lp1, int rp1,
+        int lp2 = 0, int rp2 = 0, int lp3 = 0, int rp3 = 0, bool circular = false)
+        => new(Native.vt_pad_ext(a.Handle, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, circular ? 1 : 0));
+    /// <summary>1D reflect padding along innermost axis (CPU fallback in vendored ggml).</summary>
+    public static Tensor PadReflect1d(Tensor a, int p0, int p1)
+        => new(Native.vt_pad_reflect_1d(a.Handle, p0, p1));
     public static Tensor Clamp(Tensor a, float minV, float maxV)
         => new(Native.vt_clamp(a.Handle, minV, maxV));
     public static Tensor Conv2d(Tensor a, Tensor b, int s0 = 1, int s1 = 1, int p0 = 0, int p1 = 0,
@@ -101,4 +107,28 @@ public static class Ops
         => new(Native.vt_im2col_rafa(x.Handle, K, s0, p0, d0));
     public static Tensor Col2im1d(Tensor col, int s0, int oc, int p0)
         => new(Native.vt_col2im_1d(col.Handle, s0, oc, p0));
+
+    // GDN / KDA / fused ops
+    public static Tensor GatedDeltaNet(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, Tensor state)
+        => new(Native.vt_gated_delta_net(q.Handle, k.Handle, v.Handle, g.Handle, beta.Handle, state.Handle));
+    public static Tensor L2Norm(Tensor a, float eps = 1e-6f)
+        => new(Native.vt_l2_norm(a.Handle, eps));
+    public static Tensor SwigluSplit(Tensor a, Tensor b)
+        => new(Native.vt_swiglu_split(a.Handle, b.Handle));
+    public static Tensor RmsNormGated(Tensor x, Tensor weight, Tensor z, float eps = 1e-6f)
+        => new(Native.vt_rms_norm_gated(x.Handle, weight.Handle, z.Handle, eps));
+
+    // MoE routing & indirect expert ops
+    public static Tensor MulMatId(Tensor weights, Tensor b, Tensor ids)
+        => new(Native.vt_mul_mat_id(weights.Handle, b.Handle, ids.Handle));
+    public static Tensor AddId(Tensor a, Tensor b, Tensor ids)
+        => new(Native.vt_add_id(a.Handle, b.Handle, ids.Handle));
+    public static Tensor Argsort(Tensor a, int order = 0)
+        => new(Native.vt_argsort(a.Handle, order));
+    public static Tensor ArgsortTopK(Tensor a, int k)
+        => new(Native.vt_argsort_top_k(a.Handle, k));
+    public static Tensor TopK(Tensor a, int k)
+        => new(Native.vt_top_k(a.Handle, k));
+    public static Tensor MoeGroupTopK(Tensor scores, int topK, int nGroup, int topkGroup, int groupTopkN = 2)
+        => new(Native.vt_moe_group_topk(scores.Handle, topK, nGroup, topkGroup, groupTopkN));
 }

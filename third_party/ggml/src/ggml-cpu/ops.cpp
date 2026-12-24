@@ -6426,6 +6426,92 @@ void ggml_compute_forward_rms_norm_gated(const ggml_compute_params* params, ggml
     }
 }
 
+void ggml_compute_forward_moe_group_topk(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* scores = dst->src[0];
+    const int32_t* op_p = (const int32_t*)dst->op_params;
+    const int32_t top_k        = op_p[0];
+    const int32_t n_group      = op_p[1];
+    const int32_t topk_group   = op_p[2];
+    const int32_t group_topk_n = op_p[3];
+
+    const int64_t n_experts  = scores->ne[0];
+    const int64_t group_size = n_experts / n_group;
+    const int64_t nrows      = ggml_nelements(scores) / n_experts;
+
+    const float* xd = (const float*)scores->data;
+    int32_t* yd = (int32_t*)dst->data;
+
+    const int64_t r0 = (nrows * params->ith) / params->nth;
+    const int64_t r1 = (nrows * (params->ith + 1)) / params->nth;
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const float* xr = xd + r * n_experts;
+        int32_t* yr = yd + r * top_k;
+
+        float g_scores[32];
+        for (int32_t g = 0; g < n_group; ++g) {
+            float t0 = -FLT_MAX, t1 = -FLT_MAX, t2 = -FLT_MAX, t3 = -FLT_MAX;
+            const float* gr = xr + g * group_size;
+            for (int64_t i = 0; i < group_size; ++i) {
+                const float v = gr[i];
+                if (v > t0) { t3 = t2; t2 = t1; t1 = t0; t0 = v; }
+                else if (v > t1) { t3 = t2; t2 = t1; t1 = v; }
+                else if (v > t2) { t3 = t2; t2 = v; }
+                else if (v > t3) { t3 = v; }
+            }
+            float gs = t0;
+            if (group_topk_n >= 2) gs += t1;
+            if (group_topk_n >= 3) gs += t2;
+            if (group_topk_n >= 4) gs += t3;
+            g_scores[g] = gs;
+        }
+
+        uint32_t group_mask = 0u;
+        for (int32_t k = 0; k < topk_group; ++k) {
+            float best = -FLT_MAX;
+            int32_t best_g = 0;
+            bool found = false;
+            for (int32_t g = 0; g < n_group; ++g) {
+                if ((group_mask & (1u << g)) != 0u) continue;
+                if (!found || g_scores[g] > best) {
+                    best = g_scores[g];
+                    best_g = g;
+                    found = true;
+                }
+            }
+            group_mask |= (1u << best_g);
+        }
+
+        float top_v[32];
+        int32_t top_i[32];
+        for (int32_t k = 0; k < top_k; ++k) {
+            top_v[k] = -FLT_MAX;
+            top_i[k] = -1;
+        }
+        for (int32_t g = 0; g < n_group; ++g) {
+            if ((group_mask & (1u << g)) == 0u) continue;
+            const int64_t e_start = g * group_size;
+            for (int64_t j = 0; j < group_size; ++j) {
+                const int32_t e = (int32_t)(e_start + j);
+                const float v = xr[e];
+                if (top_i[top_k - 1] < 0 || v > top_v[top_k - 1]) {
+                    int32_t pos = top_k - 1;
+                    while (pos > 0 && (top_i[pos - 1] < 0 || v > top_v[pos - 1])) {
+                        top_v[pos] = top_v[pos - 1];
+                        top_i[pos] = top_i[pos - 1];
+                        --pos;
+                    }
+                    top_v[pos] = v;
+                    top_i[pos] = e;
+                }
+            }
+        }
+        for (int32_t k = 0; k < top_k; ++k) {
+            yr[k] = top_i[k];
+        }
+    }
+}
+
 // ggml_compute_forward_im2col_back_f32
 
 void ggml_compute_forward_im2col_back_f32(const ggml_compute_params* params, ggml_tensor* dst) {

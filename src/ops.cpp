@@ -45,6 +45,21 @@ Tensor matmul(const Tensor& a, const Tensor& b) {
     return Tensor(c, &g);
 }
 
+Tensor bmm(const Tensor& a, const Tensor& b) {
+    if (b.raw()->ne[1] != a.raw()->ne[0]) {
+        throw std::runtime_error("bmm: inner dimension mismatch (PT [...,M,K] @ PT [...,K,N])");
+    }
+    if (ggml_is_quantized(b.raw()->type) || ggml_is_quantized(a.raw()->type)) {
+        throw std::runtime_error("bmm: quantized operands are not supported; use linear() for weights");
+    }
+    Graph& g = cur();
+    ggml_context* ctx = g.ctx();
+    ggml_tensor* bt = ggml_cont(ctx, ggml_transpose(ctx, b.raw()));
+    ggml_tensor* c = ggml_mul_mat(ctx, bt, a.raw());
+    g.add(c);
+    return Tensor(c, &g);
+}
+
 Tensor mul_mat(const Tensor& a, const Tensor& b) {
     Graph& g = cur();
     ggml_tensor* r = ggml_mul_mat(g.ctx(), a.raw(), b.raw());
@@ -602,6 +617,23 @@ Tensor pad(const Tensor& a, int p0, int p1, int p2, int p3) {
     return Tensor(r, &g);
 }
 
+Tensor pad_ext(const Tensor& a, int lp0, int rp0, int lp1, int rp1,
+               int lp2, int rp2, int lp3, int rp3, bool circular) {
+    Graph& g = cur();
+    ggml_tensor* r = circular
+        ? ggml_pad_ext_circular(g.ctx(), a.raw(), lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3)
+        : ggml_pad_ext(g.ctx(), a.raw(), lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor pad_reflect_1d(const Tensor& a, int p0, int p1) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_pad_reflect_1d(g.ctx(), a.raw(), p0, p1);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
 Tensor clamp(const Tensor& a, float min_v, float max_v) {
     Graph& g = cur();
     ggml_tensor* r = ggml_clamp(g.ctx(), a.raw(), min_v, max_v);
@@ -651,6 +683,49 @@ Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
 Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps) {
     Graph& g = cur();
     ggml_tensor* r = ggml_rms_norm_gated(g.ctx(), x.raw(), weight.raw(), z.raw(), eps);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor mul_mat_id(const Tensor& as, const Tensor& b, const Tensor& ids) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_mul_mat_id(g.ctx(), as.raw(), b.raw(), ids.raw());
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor add_id(const Tensor& a, const Tensor& b, const Tensor& ids) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_add_id(g.ctx(), a.raw(), b.raw(), ids.raw());
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor argsort(const Tensor& a, int order) {
+    Graph& g = cur();
+    const auto ord = order == 0 ? GGML_SORT_ORDER_ASC : GGML_SORT_ORDER_DESC;
+    ggml_tensor* r = ggml_argsort(g.ctx(), a.raw(), ord);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor argsort_top_k(const Tensor& a, int k) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_argsort_top_k(g.ctx(), a.raw(), k);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor top_k(const Tensor& a, int k) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_top_k(g.ctx(), a.raw(), k);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor moe_group_topk(const Tensor& scores, int top_k, int n_group, int topk_group, int group_topk_n) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_moe_group_topk(g.ctx(), scores.raw(), top_k, n_group, topk_group, group_topk_n);
     g.add(r);
     return Tensor(r, &g);
 }

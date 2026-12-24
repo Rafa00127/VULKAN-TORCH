@@ -3,7 +3,7 @@ import vulkantorch as mt
 
 
 class Weights:
-    def __init__(self, path, device, arena_bytes=1 << 30):
+    def __init__(self, path, device, arena_bytes=256 << 20):
         self.file = mt.GgufFile(path, device, arena_bytes)
         self.t = {n: self.file.tensor(n) for n in self.file.names()}
 

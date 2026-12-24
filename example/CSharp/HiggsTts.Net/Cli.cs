@@ -119,6 +119,7 @@ internal static class Cli
         int lookahead = 0, stepFrames = 0;        // 0 = library defaults
         int silenceStop = 0;                      // 0 = library default, <0 = disabled
         int port = 8000;
+        int workers = 0;                          // 0 = auto (min(4, queueCount))
         bool noCache = false, stream = false;
         var voiceSpecs = new List<string>();
 
@@ -148,6 +149,8 @@ internal static class Cli
                 case "--stream-step": stepFrames = int.Parse(args[++i]); break;
                 case "--silence-stop": silenceStop = int.Parse(args[++i]); break;
                 case "--port": port = int.Parse(args[++i]); break;
+                case "--workers":
+                case "--concurrency": workers = int.Parse(args[++i]); break;
                 case "--voice": voiceSpecs.Add(args[++i]); break;
                 default: positional.Add(args[i]); break;
             }
@@ -166,7 +169,7 @@ internal static class Cli
         outPath ??= Path.Combine(root, "data", "higgstts", $"cli_cs_{mode}.wav");
 
         if (mode is "serve" or "server")
-            return Server.Run(model, tokenizer, refWav, refText, voiceSpecs, port);
+            return Server.Run(model, tokenizer, refWav, refText, voiceSpecs, port, workers);
 
         var sw = Stopwatch.StartNew();
         using var tts = new Tts(model, tokenizer);
@@ -406,6 +409,8 @@ Options:
   --silence-stop <n>   stop generating after <n> samples of trailing silence
                        (default 96000 = 4 s; 0 disables the rule)
   --port <n>           serve: listen port (default 8000; always 127.0.0.1)
+  --workers <n>        serve: concurrent GPU stream workers sharing one copy of the
+                       weights (default 0 = auto min(4, hardware compute queues))
   --voice <spec>       serve: name=<wav>[,<transcript>], repeatable; "default" is
                        --ref-wav. Encoded on first use and reused.
   -h, --help           show this help

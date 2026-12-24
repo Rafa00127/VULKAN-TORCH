@@ -77,6 +77,7 @@ void ggml_compute_forward_snake_1d(const struct ggml_compute_params * params, st
 void ggml_compute_forward_snake_beta(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_d2s_crop_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_gated(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_moe_group_topk(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_conv_2d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_conv_3d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_conv_transpose_2d(const struct ggml_compute_params * params, struct ggml_tensor * dst);

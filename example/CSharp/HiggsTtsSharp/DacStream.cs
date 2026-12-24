@@ -66,7 +66,7 @@ public sealed class DacStream
     /// <summary>Below this per-chunk RMS, a chunk counts as silence.</summary>
     public float SilenceRms { get; set; } = 0.001f;
 
-    private readonly Runtime _rt;
+    private readonly IExecutionContext _rt;
     private readonly Device _dev;
     private readonly HiggsWeights _w;
     private readonly List<int> _codes = new();          // flat, growing: frame f at [f*8, f*8+8)
@@ -79,7 +79,7 @@ public sealed class DacStream
     /// <summary>Frames whose audio has actually been handed to the sink.</summary>
     public int DecodedFrames => _decoded;
 
-    public DacStream(Runtime rt, Device dev, HiggsWeights w)
+    public DacStream(IExecutionContext rt, Device dev, HiggsWeights w)
     {
         _rt = rt; _dev = dev; _w = w;
     }

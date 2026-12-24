@@ -1,11 +1,14 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Tasks;
 using HiggsTts;
 using HiggsTtsSharp;
 
@@ -21,8 +24,8 @@ namespace HiggsTts;
 /// default) gives raw PCM the way OpenAI does it: signed 16-bit little-endian, mono,
 /// 24 kHz, no container. <c>"wav"</c> prepends a RIFF header.
 ///
-/// Everything runs on one request at a time: the engine serializes on a shared
-/// scheduler, and <see cref="Tts"/> is documented not thread-safe. Requests queue.
+/// Runs up to <c>--workers</c> concurrent requests on independent Vulkan compute
+/// streams sharing a single copy of the read-only GPU weights.
 /// </summary>
 internal static class Server
 {
@@ -36,7 +39,7 @@ internal static class Server
     }
 
     public static int Run(string model, string? tokenizer, string defaultWav, string? defaultRefText,
-                          IEnumerable<string> voiceSpecs, int port)
+                          IEnumerable<string> voiceSpecs, int port, int workers = 0)
     {
         Console.OutputEncoding = Encoding.UTF8;   // logs go to a file redirected as cp936 otherwise
 
@@ -62,7 +65,9 @@ internal static class Server
         }
 
         using var tts = new Tts(model, tokenizer);
-        Console.WriteLine($"backend: {tts.BackendName}");
+        int qCount = Math.Max(1, tts.QueueCount);
+        int nWorkers = workers > 0 ? workers : Math.Min(4, qCount);
+        Console.WriteLine($"backend: {tts.BackendName}  (queues={qCount}, workers={nWorkers})");
 
         // A voice's RVQ codes depend only on the reference audio, never on the text being
         // synthesized, so encode every configured voice now — before the port opens.
@@ -75,6 +80,19 @@ internal static class Server
             Console.WriteLine($"voice '{name}': {voice.Encoded.Rows} frames "
                               + $"({swv.Elapsed.TotalMilliseconds:F0} ms)  {voice.Wav}");
         }
+
+        // Pool of N concurrent Tts workers sharing one copy of the GPU weights.
+        var forks = new List<Tts>(Math.Max(0, nWorkers - 1));
+        using var pool = new BlockingCollection<Tts>(nWorkers);
+        pool.Add(tts);
+        for (int i = 1; i < nWorkers; i++)
+        {
+            var fork = tts.Fork();
+            forks.Add(fork);
+            pool.Add(fork);
+        }
+        var queueList = new[] { tts.QueueIndex }.Concat(forks.Select(f => f.QueueIndex));
+        Console.WriteLine($"worker queues: [{string.Join(", ", queueList)}]");
 
         var listener = new HttpListener();
         string prefix = $"http://127.0.0.1:{port}/";
@@ -90,35 +108,46 @@ internal static class Server
                 $"       If this is the http.sys ACL, either run once as administrator:\n" +
                 $"         netsh http add urlacl url={prefix} user=%USERNAME%\n" +
                 $"       or pick another port with --port.");
+            foreach (var f in forks) f.Dispose();
             return 1;
         }
         Console.WriteLine($"listening on {prefix}  (POST /v1/audio/speech)");
 
-        while (true)
+        try
         {
-            HttpListenerContext ctx;
-            try
+            while (true)
             {
-                ctx = listener.GetContext();
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = listener.GetContext();
+                }
+                catch (HttpListenerException)
+                {
+                    break;   // listener stopped
+                }
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        Handle(pool, voices, ctx);
+                    }
+                    catch (Exception e)
+                    {
+                        Console.Error.WriteLine($"serve: request failed: {e.Message}");
+                        try { ctx.Response.StatusCode = 500; ctx.Response.Close(); } catch { /* gone */ }
+                    }
+                });
             }
-            catch (HttpListenerException)
-            {
-                break;   // listener stopped
-            }
-            try
-            {
-                Handle(tts, voices, ctx);
-            }
-            catch (Exception e)
-            {
-                Console.Error.WriteLine($"serve: request failed: {e.Message}");
-                try { ctx.Response.StatusCode = 500; ctx.Response.Close(); } catch { /* gone */ }
-            }
+        }
+        finally
+        {
+            foreach (var f in forks) f.Dispose();
         }
         return 0;
     }
 
-    private static void Handle(Tts tts, Dictionary<string, Voice> voices, HttpListenerContext ctx)
+    private static void Handle(BlockingCollection<Tts> pool, Dictionary<string, Voice> voices, HttpListenerContext ctx)
     {
         var req = ctx.Request;
         var res = ctx.Response;
@@ -136,6 +165,7 @@ internal static class Server
 
         string? input, voiceName = null, format = null;
         double speed = 1.0;
+        int? seedOpt = null;
         try
         {
             using var doc = JsonDocument.Parse(body);
@@ -146,6 +176,9 @@ internal static class Server
             var sp = root.TryGetProperty("speed", out var spEl) && spEl.ValueKind == JsonValueKind.Number
                 ? spEl.GetDouble() : 1.0;
             speed = sp;
+            if (root.TryGetProperty("seed", out var seedEl) && seedEl.ValueKind == JsonValueKind.Number
+                && seedEl.TryGetInt32(out int sv))
+                seedOpt = sv;
         }
         catch (JsonException e)
         {
@@ -195,13 +228,16 @@ internal static class Server
             // needs no lengths and streams chunk by chunk as intended.
             var buffer = wav ? new MemoryStream() : null;
 
-            // One synthesizer at a time: the engine holds a single scheduler.
-            lock (Lock)
+            // Acquire an idle stream worker; requests beyond --workers queue here while
+            // up to --workers run concurrently on separate Vulkan compute queues.
+            var opts = seedOpt.HasValue ? new HiggsOptions { Seed = seedOpt.Value } : null;
+            var worker = pool.Take();
+            try
             {
                 int chunks = 0, arFrames = 0;
                 long lastMs = 0, worstMs = 0;
                 var allCodes = new List<int>();
-                var (frames, stopped) = tts.SynthesizeStreamingCodes(input, refVoice, null,
+                var (frames, stopped) = worker.SynthesizeStreamingCodes(input, refVoice, opts,
                     f => { arFrames++; allCodes.AddRange(f); return true; },
                     chunk =>
                 {
@@ -226,9 +262,12 @@ internal static class Server
                     clientGone = !WriteAll(outStream, clientGone, pcmChunk);
                     return !clientGone;
                 });
-                Console.WriteLine($"serve: '{Trim(input)}' voice={voiceName ?? "default"} "
-                                  + $"-> {frames} frames, {samples / (double)SampleRate:F2} s, "
-                                  + $"first audio {firstMs:F0} ms, total {sw.Elapsed.TotalMilliseconds:F0} ms"
+                double audioSec = samples / (double)SampleRate;
+                double rtf = audioSec > 0 ? sw.Elapsed.TotalSeconds / audioSec : 0;
+                Console.WriteLine($"serve[q{worker.QueueIndex}]: '{Trim(input)}' voice={voiceName ?? "default"} "
+                                  + $"-> {frames} frames, {audioSec:F2} s, "
+                                  + $"first {firstMs:F0} ms, total {sw.Elapsed.TotalMilliseconds:F0} ms, "
+                                  + $"RTF {rtf:F3}x"
                                   + (stopped ? ", stopped on trailing silence" : ""));
                 if (Environment.GetEnvironmentVariable("HIGGS_DEBUG") == "1")
                     Console.WriteLine($"       ar-frames={arFrames} decoded-frames={frames} "
@@ -241,6 +280,10 @@ internal static class Server
                     File.WriteAllBytes(dumpPath, cb);
                     Console.WriteLine($"       dumped {allCodes.Count / 8} code frames -> {dumpPath}");
                 }
+            }
+            finally
+            {
+                pool.Add(worker);
             }
             if (buffer != null && !clientGone)
             {
@@ -267,8 +310,6 @@ internal static class Server
             try { res.Close(); } catch { /* client gone */ }
         }
     }
-
-    private static readonly object Lock = new();
 
     /// <summary>Encode a voice, timing it (-1 when it was already encoded).</summary>
     private static ReferenceVoice Encode(Tts tts, Voice voice, out long ms)

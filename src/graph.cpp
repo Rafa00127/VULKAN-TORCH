@@ -4,6 +4,7 @@
 #include "tensor.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace vt {
@@ -21,9 +22,6 @@ int64_t pt_numel(const std::vector<int64_t>& pt_shape) {
 }
 
 static thread_local Graph* t_current = nullptr;
-// The graph whose allocation the scheduler currently holds. The scheduler can
-// only track one graph at a time, so it is reset when that graph goes away.
-static Graph* t_last_computed = nullptr;
 
 Graph* Graph::current() { return t_current; }
 
@@ -51,7 +49,17 @@ Graph::Graph(ggml_backend_t backend, ggml_backend_sched_t sched, void* meta_buf,
 Graph::Graph(Runtime& rt, size_t max_nodes) : Graph(rt, rt.gpu(), max_nodes) {}
 
 Graph::Graph(Runtime& rt, Device dev, size_t max_nodes)
-    : backend_(dev.backend()), sched_(rt.sched()), device_(dev) {
+    : backend_(dev.backend()), sched_(rt.sched()), state_(rt.state()), device_(dev) {
+    const size_t bytes = ggml_tensor_overhead() * max_nodes +
+                         ggml_graph_overhead_custom(max_nodes, false);
+    owned_meta_.resize(bytes);
+    init(owned_meta_.data(), bytes, max_nodes);
+}
+
+Graph::Graph(Stream& s, size_t max_nodes) : Graph(s, s.gpu(), max_nodes) {}
+
+Graph::Graph(Stream& s, Device dev, size_t max_nodes)
+    : backend_(dev.backend()), sched_(s.sched()), state_(s.state()), device_(dev) {
     const size_t bytes = ggml_tensor_overhead() * max_nodes +
                          ggml_graph_overhead_custom(max_nodes, false);
     owned_meta_.resize(bytes);
@@ -71,9 +79,9 @@ Graph::~Graph() {
         ggml_gallocr_free(gallocr_);
         gallocr_ = nullptr;
     }
-    if (t_last_computed == this) {
+    if (state_ && state_->last_computed == this) {
         ggml_backend_sched_reset(sched_);
-        t_last_computed = nullptr;
+        state_->last_computed = nullptr;
     }
     if (ctx_ != nullptr) ggml_free(ctx_);
 }
@@ -103,17 +111,37 @@ Tensor Graph::input_i32(const std::vector<int64_t>& pt_shape, const void* data, 
 }
 
 void Graph::set_input(ggml_tensor* node, const void* data, size_t bytes) {
-    // Replace rather than append when the node is already registered, so a
-    // captured graph can be replayed with fresh inputs via compute().
-    std::vector<uint8_t> buf(bytes);
-    std::copy_n(static_cast<const uint8_t*>(data), bytes, buf.data());
+    // Reuse existing storage capacity when updating an already-registered input
+    // so hot replay loops do zero heap allocations.
     for (auto& [n, existing] : inputs_) {
         if (n == node) {
-            existing = std::move(buf);
+            existing.resize(bytes);
+            if (bytes > 0) std::memcpy(existing.data(), data, bytes);
             return;
         }
     }
+    std::vector<uint8_t> buf(bytes);
+    if (bytes > 0) std::memcpy(buf.data(), data, bytes);
     inputs_.emplace_back(node, std::move(buf));
+}
+
+void Graph::upload_input(ggml_tensor* node, const void* data, size_t bytes) {
+    if (node == nullptr || node->buffer == nullptr) {
+        throw std::runtime_error("Graph::upload_input: call alloc_static() before direct upload");
+    }
+    if (ggml_backend_buffer_get_type(node->buffer) == ggml_backend_get_default_buffer_type(backend_)) {
+        ggml_backend_tensor_set_async(backend_, node, data, 0, bytes);
+    } else {
+        ggml_backend_tensor_set(node, data, 0, bytes);
+    }
+    // Remove any stale staged copy for this node so submit_static/compute_static
+    // will not overwrite the directly uploaded data.
+    for (auto it = inputs_.begin(); it != inputs_.end(); ++it) {
+        if (it->first == node) {
+            inputs_.erase(it);
+            break;
+        }
+    }
 }
 
 void Graph::apply_matmul_prec() {
@@ -153,7 +181,12 @@ void Graph::compute() {
         throw std::runtime_error("Graph: ggml_backend_sched_alloc_graph failed");
     }
     for (auto& [node, data] : inputs_) {
-        ggml_backend_tensor_set(node, data.data(), 0, data.size());
+        if (node->buffer != nullptr &&
+            ggml_backend_buffer_get_type(node->buffer) == ggml_backend_get_default_buffer_type(backend_)) {
+            ggml_backend_tensor_set_async(backend_, node, data.data(), 0, data.size());
+        } else {
+            ggml_backend_tensor_set(node, data.data(), 0, data.size());
+        }
     }
 
     const ggml_status st = ggml_backend_sched_graph_compute(sched_, gf_);
@@ -161,7 +194,7 @@ void Graph::compute() {
         throw std::runtime_error("Graph: ggml_backend_sched_graph_compute failed");
     }
     computed_ = true;
-    t_last_computed = this;
+    if (state_) state_->last_computed = this;
 }
 
 void Graph::alloc_static() {
@@ -174,19 +207,29 @@ void Graph::alloc_static() {
     }
 }
 
-void Graph::compute_static() {
+void Graph::submit_static() {
     if (gallocr_ == nullptr) {
-        throw std::runtime_error("Graph::compute_static: call alloc_static() first");
+        throw std::runtime_error("Graph::submit_static: call alloc_static() first");
     }
     apply_matmul_prec();
     for (auto& [node, data] : inputs_) {
-        ggml_backend_tensor_set(node, data.data(), 0, data.size());
+        if (node->buffer != nullptr &&
+            ggml_backend_buffer_get_type(node->buffer) == ggml_backend_get_default_buffer_type(backend_)) {
+            ggml_backend_tensor_set_async(backend_, node, data.data(), 0, data.size());
+        } else {
+            ggml_backend_tensor_set(node, data.data(), 0, data.size());
+        }
     }
-    const ggml_status st = ggml_backend_graph_compute(backend_, gf_);
+    const ggml_status st = ggml_backend_graph_compute_async(backend_, gf_);
     if (st != GGML_STATUS_SUCCESS) {
-        throw std::runtime_error("Graph: ggml_backend_graph_compute failed");
+        throw std::runtime_error("Graph: ggml_backend_graph_compute_async failed");
     }
     computed_ = true;
+}
+
+void Graph::compute_static() {
+    submit_static();
+    ggml_backend_synchronize(backend_);
 }
 
 void Graph::compute_if_needed() {
@@ -196,7 +239,24 @@ void Graph::compute_if_needed() {
 
 void Graph::read(ggml_tensor* node, void* dst, size_t bytes) {
     compute_if_needed();
-    ggml_backend_tensor_get(node, dst, 0, bytes);
+    if (node->buffer != nullptr &&
+        ggml_backend_buffer_get_type(node->buffer) == ggml_backend_get_default_buffer_type(backend_)) {
+        ggml_backend_tensor_get_async(backend_, node, dst, 0, bytes);
+        ggml_backend_synchronize(backend_);
+    } else {
+        ggml_backend_tensor_get(node, dst, 0, bytes);
+    }
+}
+
+void Graph::read_async(ggml_tensor* node, void* dst, size_t bytes) {
+    compute_if_needed();
+    if (node->buffer != nullptr &&
+        ggml_backend_buffer_get_type(node->buffer) == ggml_backend_get_default_buffer_type(backend_)) {
+        ggml_backend_tensor_get_async(backend_, node, dst, 0, bytes);
+    } else {
+        ggml_backend_synchronize(backend_);
+        ggml_backend_tensor_get(node, dst, 0, bytes);
+    }
 }
 
 }  // namespace vt

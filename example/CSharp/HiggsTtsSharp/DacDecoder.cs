@@ -10,7 +10,7 @@ public static class DacDecoder
 
     private static readonly int[] ResDil = { 1, 3, 9 };
 
-    public static float[] Decode(Runtime rt, Device dev, HiggsWeights w, int[] codes, int t)
+    public static float[] Decode(IExecutionContext rt, Device dev, HiggsWeights w, int[] codes, int t)
     {
         using var g = new Graph(rt, dev);
         g.Enter();

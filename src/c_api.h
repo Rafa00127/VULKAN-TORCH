@@ -32,12 +32,49 @@ extern "C" {
 // the next vt_* call on this thread. "" when the last call succeeded.
 VT_API const char* vt_last_error(void);
 
-// ---- runtime / device ----
+// ---- runtime / stream / device ----
 VT_API void* vt_runtime_new(void);
 VT_API void  vt_runtime_free(void* rt);
 VT_API const char* vt_runtime_name(void* rt);
 VT_API void* vt_runtime_gpu(void* rt);   // device handle
 VT_API void* vt_runtime_cpu(void* rt);
+VT_API int   vt_runtime_queue_index(void* rt);
+VT_API int   vt_runtime_queue_count(void* rt);
+VT_API void  vt_runtime_synchronize(void* rt);
+
+VT_API void* vt_runtime_create_stream(void* rt, int queue_index);
+VT_API void  vt_stream_free(void* stream);
+VT_API void* vt_stream_gpu(void* stream);
+VT_API void* vt_stream_cpu(void* stream);
+VT_API int   vt_stream_queue_index(void* stream);
+VT_API int   vt_stream_queue_count(void* stream);
+VT_API void  vt_stream_synchronize(void* stream);
+
+// ---- events (cross-stream GPU sync via timeline semaphore) ----
+VT_API void* vt_runtime_create_event(void* rt);
+VT_API void* vt_stream_create_event(void* stream);
+VT_API void  vt_event_free(void* ev);
+VT_API int   vt_event_synchronize(void* ev);
+VT_API int   vt_runtime_record_event(void* rt, void* ev);
+VT_API int   vt_runtime_wait_event(void* rt, void* ev);
+VT_API int   vt_stream_record_event(void* stream, void* ev);
+VT_API int   vt_stream_wait_event(void* stream, void* ev);
+
+// ---- pinned host staging buffers (zero-copy GPU DMA) ----
+VT_API void*  vt_runtime_alloc_pinned(void* rt, size_t bytes);
+VT_API void*  vt_stream_alloc_pinned(void* stream, size_t bytes);
+VT_API void   vt_pinned_free(void* pbuf);
+VT_API void*  vt_pinned_data(void* pbuf);
+VT_API size_t vt_pinned_size(void* pbuf);
+VT_API int    vt_pinned_is_pinned(void* pbuf);
+
+// ---- GPU-to-GPU tensor copy ----
+VT_API int   vt_runtime_copy_tensor(void* rt, void* src, void* dst);
+VT_API int   vt_stream_copy_tensor(void* stream, void* src, void* dst);
+VT_API int   vt_runtime_copy_tensor_bytes(void* rt, void* src, size_t src_offset,
+                                          void* dst, size_t dst_offset, size_t nbytes);
+VT_API int   vt_stream_copy_tensor_bytes(void* stream, void* src, size_t src_offset,
+                                         void* dst, size_t dst_offset, size_t nbytes);
 
 // ---- gguf ----
 VT_API void* vt_gguf_new(const char* path, void* device, size_t arena_bytes);
@@ -57,6 +94,8 @@ VT_API int   vt_memory_tensor(void* m, const int64_t* shape, int ndim, int dtype
 // ---- graph (capture scope) ----
 VT_API void* vt_graph_new(void* rt, void* device);
 VT_API void* vt_graph_new_n(void* rt, void* device, size_t max_nodes);
+VT_API void* vt_graph_new_stream(void* stream, void* device);
+VT_API void* vt_graph_new_stream_n(void* stream, void* device, size_t max_nodes);
 VT_API void  vt_graph_free(void* g);
 VT_API void  vt_graph_enter(void* g);
 VT_API void  vt_graph_exit(void* g);
@@ -70,7 +109,11 @@ VT_API int   vt_graph_n_nodes(void* g);            // captured-graph size (intro
 VT_API int   vt_graph_compute(void* g);
 VT_API int   vt_graph_alloc_static(void* g);
 VT_API int   vt_graph_compute_static(void* g);
+VT_API int   vt_graph_submit_static(void* g);
+VT_API void  vt_graph_set_matmul_f32acc(void* g, int on);
 VT_API int   vt_graph_set_input(void* g, void* tensor, const void* data, size_t bytes);
+VT_API int   vt_graph_upload_input(void* g, void* tensor, const void* data, size_t bytes);
+VT_API int   vt_graph_read_async(void* g, void* tensor, void* out, size_t bytes);
 
 // ---- tensor metadata ----
 VT_API int     vt_tensor_dim(void* t);
@@ -85,6 +128,7 @@ VT_API int     vt_tensor_to_bytes(void* t, void* out, size_t bytes);  // raw dev
 
 // ---- ops (PyTorch semantics; every op appends to the current Graph) ----
 VT_API void* vt_matmul(void* a, void* b);
+VT_API void* vt_bmm(void* a, void* b);
 VT_API void* vt_mul_mat(void* a, void* b);
 VT_API void* vt_add(void* a, void* b);
 VT_API void* vt_sub(void* a, void* b);
@@ -152,8 +196,25 @@ VT_API void* vt_conv_transpose_2d(void* a, void* b, int stride);
 VT_API void* vt_pool_2d(void* a, int op, int k0, int k1, int s0, int s1, float p0, float p1);
 VT_API void* vt_upsample(void* a, int scale_factor, int mode);
 VT_API void* vt_pad(void* a, int p0, int p1, int p2, int p3);
+VT_API void* vt_pad_ext(void* a, int lp0, int rp0, int lp1, int rp1,
+                        int lp2, int rp2, int lp3, int rp3, int circular);
+VT_API void* vt_pad_reflect_1d(void* a, int p0, int p1);
 VT_API void* vt_clamp(void* a, float min_v, float max_v);
 VT_API void* vt_gelu_erf(void* a);
+
+// ---- GDN / KDA / fused ops ----
+VT_API void* vt_gated_delta_net(void* q, void* k, void* v, void* g, void* beta, void* state);
+VT_API void* vt_l2_norm(void* a, float eps);
+VT_API void* vt_swiglu_split(void* a, void* b);
+VT_API void* vt_rms_norm_gated(void* x, void* weight, void* z, float eps);
+
+// ---- MoE ops ----
+VT_API void* vt_mul_mat_id(void* as, void* b, void* ids);
+VT_API void* vt_add_id(void* a, void* b, void* ids);
+VT_API void* vt_argsort(void* a, int order);
+VT_API void* vt_argsort_top_k(void* a, int k);
+VT_API void* vt_top_k(void* a, int k);
+VT_API void* vt_moe_group_topk(void* scores, int top_k, int n_group, int topk_group, int group_topk_n);
 
 #ifdef __cplusplus
 }

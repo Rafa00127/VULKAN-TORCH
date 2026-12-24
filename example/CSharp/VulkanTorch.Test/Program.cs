@@ -141,6 +141,101 @@ internal static class Program
             g.Exit();
         }
 
+        // ---- bmm (4D), pad_ext (causal & circular), pad_reflect_1d, SetMatmulF32Acc ----
+        {
+            using var g = new Graph(rt, dev);
+            g.Enter();
+            var a = g.Input(new long[] { 2, 2, 3, 4 }, new float[2 * 2 * 3 * 4] {
+                1,2,3,4, 5,6,7,8, 9,10,11,12,  1,0,0,0, 0,1,0,0, 0,0,1,0,
+                2,0,0,0, 0,2,0,0, 0,0,2,0,    -1,1,-1,1, 2,-2,2,-2, 0,1,0,1 });
+            var b = g.Input(new long[] { 2, 2, 4, 2 }, new float[2 * 2 * 4 * 2] {
+                1,0, 0,1, 1,1, 0,0,   1,2, 3,4, 5,6, 7,8,
+                1,1, 2,2, 3,3, 4,4,   1,0, 0,1, 1,0, 0,1 });
+            var c = Ops.Bmm(a, b).MarkOutput();
+            var x1 = g.Input(new long[] { 2, 4 }, new float[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+            var pCausal = Ops.PadExt(x1, 2, 0, 0, 0).MarkOutput();
+            var pCirc = Ops.PadExt(x1, 1, 2, 0, 0, circular: true).MarkOutput();
+            g.Exit();
+            g.SetMatmulF32Acc(true);
+            g.AllocStatic();
+            g.ComputeStatic();
+
+            var cGot = c.ToFloats(g);
+            var pCausalGot = pCausal.ToFloats(g);
+            var pCircGot = pCirc.ToFloats(g);
+            // Row 0 of batch 0, head 0: [1,2,3,4] @ [[1,0],[0,1],[1,1],[0,0]] = [4, 5]
+            bool bmmOk = Math.Abs(cGot[0] - 4f) < 1e-4f && Math.Abs(cGot[1] - 5f) < 1e-4f;
+            bool padOk = pCausalGot.Length == 12 && pCausalGot[0] == 0f && pCausalGot[1] == 0f && pCausalGot[2] == 1f
+                      && pCircGot.Length == 14 && pCircGot[0] == 4f && pCircGot[1] == 1f && pCircGot[5] == 1f && pCircGot[6] == 2f;
+            Console.WriteLine($"[{(bmmOk && padOk ? " OK " : "FAIL")}] bmm(4D) + pad_ext(causal/circular) + SetMatmulF32Acc");
+            if (!bmmOk || !padOk) fails++;
+        }
+
+        {
+            using var g = new Graph(rt, dev);
+            g.Enter();
+            var x1 = g.Input(new long[] { 1, 4 }, new float[] { 10, 20, 30, 40 });
+            var pRefl = Ops.PadReflect1d(x1, 2, 1).MarkOutput();
+            g.Exit();
+            g.Compute();
+            var r = pRefl.ToFloats(g);
+            bool reflOk = r.Length == 7 && r[0] == 30f && r[1] == 20f && r[2] == 10f && r[6] == 30f;
+            Console.WriteLine($"[{(reflOk ? " OK " : "FAIL")}] pad_reflect_1d");
+            if (!reflOk) fails++;
+        }
+
+        // ---- CausalMaskTable + KvCache (batchSize=2) + SnapshotPrefix/RestorePrefix ----
+        {
+            using var maskTbl = new CausalMaskTable(dev, 16);
+            using var kv = new KvCache(dev, layers: 2, heads: 2, headDim: 4, maxCtx: 8, batchSize: 2);
+            using var gw = new Graph(rt, dev);
+            gw.Enter();
+            var pos = gw.InputI32(new long[] { 2 }, new int[] { 1, 3 });
+            var maskRows = maskTbl.Row(pos, 6).MarkOutput();
+            var idx = gw.InputI32(new long[] { 3 }, new int[] { 0, 1, 2 });
+            var kData = new float[2 * 3 * 4];
+            var vData = new float[2 * 3 * 4];
+            for (int i = 0; i < kData.Length; i++) { kData[i] = i + 1; vData[i] = -(i + 1); }
+            for (int l = 0; l < 2; l++)
+            {
+                var (kw, vw) = kv.WriteView(l, slot: 0);
+                Ops.SetRows(kw, gw.Input(new long[] { 2, 3, 4 }, kData), idx);
+                Ops.SetRows(vw, gw.Input(new long[] { 2, 3, 4 }, vData), idx);
+            }
+            gw.Exit();
+            gw.AllocStatic();
+            gw.ComputeStatic();
+
+            var maskBytes = maskRows.ToBytes(gw);
+            ushort m00 = BitConverter.ToUInt16(maskBytes, 0);
+            ushort m02 = BitConverter.ToUInt16(maskBytes, 4);
+            bool maskOk = m00 == 0x0000 && m02 == 0xFC00;
+
+            using var snap = kv.SnapshotPrefix(rt, nTokens: 3, slot: 0);
+            using var ev = rt.CreateEvent();
+            rt.RecordEvent(ev);
+            using var s1 = rt.CreateStream();
+            s1.WaitEvent(ev);
+            kv.RestorePrefix(s1, snap, slot: 1);
+            s1.Synchronize();
+
+            using var gr = new Graph(s1, s1.Gpu());
+            gr.Enter();
+            var (kr0, _) = kv.ReadView(0, 3, slot: 0);
+            var (kr1, _) = kv.ReadView(0, 3, slot: 1);
+            kr0.MarkOutput();
+            kr1.MarkOutput();
+            gr.Exit();
+            gr.AllocStatic();
+            gr.ComputeStatic();
+
+            var b0 = kr0.ToBytes(gr);
+            var b1 = kr1.ToBytes(gr);
+            bool kvOk = b0.AsSpan().SequenceEqual(b1);
+            Console.WriteLine($"[{(maskOk && kvOk ? " OK " : "FAIL")}] CausalMaskTable + KvCache(batch=2) cross-stream snapshot/restore");
+            if (!maskOk || !kvOk) fails++;
+        }
+
         ExpectFailure("GgufFile on a missing path", "failed to open",
             () => { using var f = new GgufFile("no-such-model.gguf", dev); }, ref fails);
 

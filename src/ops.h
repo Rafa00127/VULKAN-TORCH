@@ -9,7 +9,10 @@ namespace vt {
 // All ops append nodes to the current Graph (see Graph::Scope) and return a
 // handle. Nothing is computed until a Tensor is materialized (to_host).
 
-Tensor matmul(const Tensor& a, const Tensor& b);  // a @ b, PyTorch semantics
+Tensor matmul(const Tensor& a, const Tensor& b);  // a @ b, PyTorch semantics (2D)
+// Batched matrix multiply (2D/3D/4D): PT [..., M, K] @ PT [..., K, N] -> PT [..., M, N]
+// with ggml broadcasting on leading batch dims. Operands must be unquantized.
+Tensor bmm(const Tensor& a, const Tensor& b);
 Tensor mul_mat(const Tensor& a, const Tensor& b);  // raw ggml_mul_mat(a, b)
 
 Tensor add(const Tensor& a, const Tensor& b);
@@ -154,6 +157,12 @@ Tensor pool_2d(const Tensor& a, int op, int k0, int k1, int s0, int s1, float p0
 Tensor upsample(const Tensor& a, int scale_factor, int mode);
 // zero-pad the END of each ggml dim (ne0=W, ne1=H, ...); p0 pads W, p1 pads H.
 Tensor pad(const Tensor& a, int p0, int p1, int p2, int p3);
+// Asymmetric zero/circular pad on both sides of each ggml dim (ne0..ne3).
+// Native on Vulkan GPU (e.g. causal Conv1d left-padding on time dim).
+Tensor pad_ext(const Tensor& a, int lp0, int rp0, int lp1, int rp1,
+               int lp2 = 0, int rp2 = 0, int lp3 = 0, int rp3 = 0, bool circular = false);
+// 1D reflection pad along ggml ne0 (left p0, right p1).
+Tensor pad_reflect_1d(const Tensor& a, int p0, int p1);
 // elementwise clamp  min(a, max) -> [min_v, max_v].
 Tensor clamp(const Tensor& a, float min_v, float max_v);
 
@@ -168,5 +177,21 @@ Tensor snake_beta(const Tensor& x, const Tensor& alpha, const Tensor& inv_beta);
 Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
                     int st, int sf, int t0, int f0);
 Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps = 1e-6f);
+
+// MoE routing & indirect expert ops (ggml-vulkan fuses MUL_MAT_ID+ADD_ID+MUL
+// and SOFTMAX/SIGMOID+ARGSORT+VIEW into topk_moe automatically).
+// mul_mat_id: as [n_experts, out, in], b [n_tokens, n_used_or_1, in],
+//   ids I32 [n_tokens, n_used] -> [n_tokens, n_used, out].
+Tensor mul_mat_id(const Tensor& as, const Tensor& b, const Tensor& ids);
+// add_id: a [n_tokens, n_used, out], b [n_experts, out], ids I32 [n_tokens, n_used].
+Tensor add_id(const Tensor& a, const Tensor& b, const Tensor& ids);
+// argsort along last dim -> I32 indices. order: 0 = ASC, 1 = DESC.
+Tensor argsort(const Tensor& a, int order = 0);
+// top-k via argsort(DESC) + view (triggers ggml-vulkan topk_moe fusion).
+Tensor argsort_top_k(const Tensor& a, int k);
+// native GGML_OP_TOP_K along last dim -> I32 indices (unordered).
+Tensor top_k(const Tensor& a, int k);
+// DeepSeek-V3 / Ling-V3 group-limited MoE top-k selection -> I32 indices [..., top_k].
+Tensor moe_group_topk(const Tensor& scores, int top_k, int n_group, int topk_group, int group_topk_n = 2);
 
 }  // namespace vt

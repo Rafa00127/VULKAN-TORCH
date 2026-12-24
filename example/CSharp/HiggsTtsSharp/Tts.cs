@@ -45,7 +45,10 @@ public sealed class Tts : IDisposable
     private const int TokTts = 151667, TokRefText = 151680, TokRefAudio = 151679;
     private const int TokText = 151672, TokAudio = 151670, AudioPlaceholder = -100;
 
-    private readonly Runtime _rt;
+    private readonly Runtime _rootRt;
+    private readonly IExecutionContext _rt;
+    private readonly ComputeStream? _ownedStream;
+    private readonly bool _ownsRoot;
     private readonly Device _dev;
     private readonly HiggsWeights _w;
     private HiggsTokenizer? _tok;
@@ -53,7 +56,9 @@ public sealed class Tts : IDisposable
 
     public Tts(string modelGgufPath, string? tokenizerJsonPath = null)
     {
-        _rt = new Runtime();
+        _rootRt = new Runtime();
+        _rt = _rootRt;
+        _ownsRoot = true;
         _dev = _rt.Gpu();
         _w = new HiggsWeights(modelGgufPath, _dev,
             HiggsTts.HiggsWeights.PrefillPrefixes.Concat(HiggsTts.HiggsWeights.BackbonePrefixes).ToArray(),
@@ -64,6 +69,32 @@ public sealed class Tts : IDisposable
             ? new HiggsTokenizer(tokenizerJsonPath)
             : HiggsTokenizer.FromGguf(modelGgufPath);
     }
+
+    private Tts(Runtime rootRt, ComputeStream stream, HiggsWeights sharedWeights, HiggsTokenizer? sharedTok)
+    {
+        _rootRt = rootRt;
+        _rt = stream;
+        _ownedStream = stream;
+        _ownsRoot = false;
+        _dev = stream.Gpu();
+        _w = sharedWeights;
+        _tok = sharedTok;
+    }
+
+    /// <summary>
+    /// Spawn a concurrent synthesis worker on its own hardware compute stream, sharing
+    /// this instance's read-only GPU weights and tokenizer with zero VRAM duplication.
+    /// Each forked <see cref="Tts"/> must be used by at most one thread at a time;
+    /// dispose forks before disposing the root <see cref="Tts"/>.
+    /// </summary>
+    public Tts Fork(int queueIndex = -1)
+    {
+        var stream = _rootRt.CreateStream(queueIndex);
+        return new Tts(_rootRt, stream, _w, _tok);
+    }
+
+    public int QueueIndex => _rt.QueueIndex;
+    public int QueueCount => _rt.QueueCount;
 
     /// <summary>Override the BPE tokenizer with an HF tokenizer.json (empty path = keep the GGUF-built one).</summary>
     public bool SetTokenizer(string tokenizerJsonPath)
@@ -228,8 +259,15 @@ public sealed class Tts : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _w.Dispose();
-        _rt.Dispose();
+        if (_ownsRoot)
+        {
+            _w.Dispose();
+            _rootRt.Dispose();
+        }
+        else
+        {
+            _ownedStream?.Dispose();
+        }
         _disposed = true;
     }
 }

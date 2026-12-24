@@ -15,6 +15,7 @@ namespace vt {
 
 class Tensor;
 class Runtime;
+class Stream;
 
 // Create a tensor with a PyTorch-order shape (stored reversed as ggml ne[]).
 ggml_tensor* new_tensor_pt(ggml_context* ctx, ggml_type type, const std::vector<int64_t>& pt_shape);
@@ -29,6 +30,8 @@ public:
           size_t max_nodes = 16384);
     Graph(Runtime& rt, size_t max_nodes = 16384);
     Graph(Runtime& rt, Device dev, size_t max_nodes = 16384);
+    Graph(Stream& s, size_t max_nodes = 16384);
+    Graph(Stream& s, Device dev, size_t max_nodes = 16384);
     ~Graph();
 
     Graph(const Graph&) = delete;
@@ -51,6 +54,10 @@ public:
     Tensor input_i32(const std::vector<int64_t>& pt_shape, const void* data, size_t bytes);
 
     void set_input(ggml_tensor* node, const void* data, size_t bytes);
+    // Directly upload host data into an already-allocated input tensor (after
+    // alloc_static()) without staging an extra host copy. When `data` points into a
+    // PinnedBuffer, the Vulkan backend performs a zero-copy async DMA transfer.
+    void upload_input(ggml_tensor* node, const void* data, size_t bytes);
     void mark_output(ggml_tensor* node) { ggml_set_output(node); }
 
     // Force f32 accumulation for F16-weight compute: every GGML_OP_MUL_MAT node in
@@ -69,6 +76,10 @@ public:
     // A graph is either sched-driven (compute) or static-driven (compute_static).
     void alloc_static();
     void compute_static();
+    // Asynchronous static replay: uploads any pending set_input() buffers and
+    // enqueues the graph without waiting for GPU completion. Pair with
+    // Stream/Runtime::synchronize(), Event, or read()/read_async().
+    void submit_static();
 
     void compute_if_needed();
     // Force a (re)compute of the already-captured graph. Pair with set_input() to
@@ -76,6 +87,9 @@ public:
     // (the graph build is skipped; reset + alloc + compute still happen).
     void compute();
     void read(ggml_tensor* node, void* dst, size_t bytes);
+    // Enqueue an asynchronous D2H copy into `dst` (zero-copy direct DMA when `dst`
+    // is inside a PinnedBuffer). Caller must synchronize before reading `dst`.
+    void read_async(ggml_tensor* node, void* dst, size_t bytes);
 
     static Graph* current();
 
@@ -99,6 +113,7 @@ private:
 
     ggml_backend_t backend_ = nullptr;
     ggml_backend_sched_t sched_ = nullptr;
+    std::shared_ptr<BackendState> state_;
     Device device_;
     ggml_context* ctx_ = nullptr;
     ggml_cgraph* gf_ = nullptr;

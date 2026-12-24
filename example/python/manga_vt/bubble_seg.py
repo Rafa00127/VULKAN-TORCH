@@ -372,16 +372,30 @@ def postprocess(pred, proto, image_hw, input_hw, *, conf=CONF, iou=IOU,
 class BubbleSeg:
     _CACHE_MAX = 4
 
-    def __init__(self, rt=None, device=None, model_path=None):
-        self.rt = rt or mt.Runtime()
+    def __init__(self, rt=None, device=None, model_path=None, *, stream=None, shared_weights=None):
+        self.rt = stream or rt or mt.Runtime()
         self.dev = device or self.rt.gpu()
-        path = model_path or _paths.model_file(_paths.BUBBLE_GGUF)
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"Bubble segmentation model not found: {path}")
-        self.w = weights.Weights(path, self.dev, arena_bytes=1 << 30)
+        if shared_weights is not None:
+            self.w = shared_weights
+        else:
+            path = model_path or _paths.model_file(_paths.BUBBLE_GGUF)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Bubble segmentation model not found: {path}")
+            self.w = weights.Weights(path, self.dev)
         self.dfl_bins = np.frombuffer(
             self.w["model.23.dfl.conv.weight"].to_bytes(), np.float32).reshape(-1)[:16].copy()
         self._cache = {}
+
+    def fork(self, stream):
+        """Return a new BubbleSeg bound to `stream`, sharing read-only GPU weights
+        with an independent per-stream static graph cache."""
+        clone = object.__new__(type(self))
+        clone.rt = stream
+        clone.dev = stream.gpu()
+        clone.w = self.w
+        clone.dfl_bins = self.dfl_bins
+        clone._cache = {}
+        return clone
 
     def _run(self, arr):
         key = tuple(arr.shape)

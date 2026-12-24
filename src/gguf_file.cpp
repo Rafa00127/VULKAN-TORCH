@@ -21,9 +21,26 @@ GgufFile::GgufFile(const std::string& path, Device dev, size_t arena_bytes)
         throw std::runtime_error("GgufFile: failed to open " + path);
     }
     data_offset_ = gguf_get_data_offset(gguf_);
+
+    // Sum actual tensor storage (with 16-byte alignment padding per tensor) so
+    // small models allocate an exact-fit buffer instead of wasting a 1 GiB arena
+    // when callers pass a large chunk cap.
+    size_t total_needed = 0;
+    const int64_t n_tensors = gguf_get_n_tensors(gguf_);
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        ggml_tensor* t = ggml_get_tensor(meta_, gguf_get_tensor_name(gguf_, i));
+        if (t != nullptr) {
+            const size_t aligned = (ggml_nbytes(t) + 15) & ~size_t(15);
+            total_needed += aligned + 16;
+        }
+    }
+
     // Chunk arenas so no single Vulkan buffer exceeds the device limit.
     const size_t max_alloc = ggml_backend_get_max_size(dev.backend());
-    arena_cap_ = (max_alloc > 0 && max_alloc < arena_bytes) ? max_alloc : arena_bytes;
+    size_t cap = arena_bytes;
+    if (max_alloc > 0 && max_alloc < cap) cap = max_alloc;
+    if (total_needed > 0 && total_needed < cap) cap = total_needed;
+    arena_cap_ = cap;
 }
 
 GgufFile::~GgufFile() {

@@ -301,7 +301,7 @@ public static class EncodeRef
     }
 
     /// <summary>Reference audio -> RVQ codes PT [T, 8]. Mirrors tts.py HiggsTTS.encode_ref.</summary>
-    public static int[,] Run(Runtime rt, Device dev, HiggsWeights w, float[] waveform, int sampleRate,
+    public static int[,] Run(IExecutionContext rt, Device dev, HiggsWeights w, float[] waveform, int sampleRate,
                              int padFrames = 0)
     {
         var wav = (float[])waveform.Clone();

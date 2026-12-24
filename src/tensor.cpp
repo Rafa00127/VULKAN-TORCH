@@ -39,30 +39,39 @@ static void require_contiguous(const ggml_tensor* t) {
 
 std::vector<float> Tensor::to_host() const {
     if (!t_) throw std::runtime_error("to_host: undefined tensor");
-    if (g_ != nullptr) g_->compute_if_needed();
     require_contiguous(t_);
 
     std::vector<float> out(static_cast<std::size_t>(ggml_nelements(t_)));
-    ggml_backend_tensor_get(t_, out.data(), 0, out.size() * sizeof(float));
+    if (g_ != nullptr) {
+        g_->read(t_, out.data(), out.size() * sizeof(float));
+    } else {
+        ggml_backend_tensor_get(t_, out.data(), 0, out.size() * sizeof(float));
+    }
     return out;
 }
 
 std::string Tensor::to_host_bytes() const {
     if (!t_) throw std::runtime_error("to_host_bytes: undefined tensor");
-    if (g_ != nullptr) g_->compute_if_needed();
     require_contiguous(t_);
     const size_t n = ggml_nbytes(t_);
     std::string out(n, '\0');
-    ggml_backend_tensor_get(t_, out.data(), 0, n);
+    if (g_ != nullptr) {
+        g_->read(t_, out.data(), n);
+    } else {
+        ggml_backend_tensor_get(t_, out.data(), 0, n);
+    }
     return out;
 }
 
 void Tensor::to_host_bytes_into(void* out, size_t bytes) const {
     if (!t_) throw std::runtime_error("to_host_bytes_into: undefined tensor");
-    if (g_ != nullptr) g_->compute_if_needed();
     require_contiguous(t_);
     if (bytes > ggml_nbytes(t_)) throw std::runtime_error("to_host_bytes_into: buffer too small");
-    ggml_backend_tensor_get(t_, out, 0, bytes);
+    if (g_ != nullptr) {
+        g_->read(t_, out, bytes);
+    } else {
+        ggml_backend_tensor_get(t_, out, 0, bytes);
+    }
 }
 
 std::string Tensor::backend_name() const {

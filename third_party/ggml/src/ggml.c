@@ -1089,9 +1089,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SNAKE_BETA",
     "D2S_CROP_ADD",
     "RMS_NORM_GATED",
+    "MOE_GROUP_TOPK",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1210,9 +1211,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "snake_beta(x, alpha, inv_beta)",
     "d2s_crop_add(h, s, bias)",
     "rms_norm_gated(x, w, z)",
+    "moe_group_topk(scores)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4669,6 +4671,36 @@ struct ggml_tensor * ggml_rms_norm_gated(
     result->src[0] = x;
     result->src[1] = weight;
     result->src[2] = z;
+
+    return result;
+}
+
+// ggml_moe_group_topk
+
+struct ggml_tensor * ggml_moe_group_topk(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * scores,
+        int32_t               top_k,
+        int32_t               n_group,
+        int32_t               topk_group,
+        int32_t               group_topk_n) {
+    GGML_ASSERT(ggml_is_contiguous(scores));
+    GGML_ASSERT(scores->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_group >= 1 && n_group <= 32);
+    GGML_ASSERT(topk_group >= 1 && topk_group <= n_group);
+    GGML_ASSERT(group_topk_n >= 1 && group_topk_n <= 4);
+    GGML_ASSERT(scores->ne[0] % n_group == 0);
+    GGML_ASSERT(top_k >= 1 && top_k <= 32 && top_k <= (scores->ne[0] / n_group) * topk_group);
+
+    int64_t ne[GGML_MAX_DIMS] = { top_k, scores->ne[1], scores->ne[2], scores->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (moe_group_topk)", scores->name);
+
+    int32_t params[4] = { top_k, n_group, topk_group, group_topk_n };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_MOE_GROUP_TOPK;
+    result->src[0] = scores;
 
     return result;
 }

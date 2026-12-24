@@ -39,7 +39,102 @@ public sealed class Device
     public Device(IntPtr handle) => Handle = handle;
 }
 
-public sealed class Runtime : IDisposable
+/// <summary>
+/// A GPU synchronization event (timeline semaphore across streams on Vulkan,
+/// lightweight VkEvent within the same queue). Reusable across iterations.
+/// </summary>
+public sealed class GpuEvent : IDisposable
+{
+    internal IntPtr H { get; private set; }
+    internal GpuEvent(IntPtr handle) => H = handle;
+
+    public void Synchronize() => VtError.Ok(Native.vt_event_synchronize(H), "GpuEvent.Synchronize");
+
+    public void Dispose()
+    {
+        if (H != IntPtr.Zero) { Native.vt_event_free(H); H = IntPtr.Zero; }
+    }
+}
+
+/// <summary>
+/// Host-visible pinned buffer registered with the GPU backend for zero-copy async DMA.
+/// </summary>
+public sealed unsafe class PinnedBuffer : IDisposable
+{
+    private IntPtr _h;
+    internal PinnedBuffer(IntPtr handle) => _h = handle;
+
+    public IntPtr Data => Native.vt_pinned_data(_h);
+    public long Size => (long)Native.vt_pinned_size(_h);
+    public bool IsPinned => Native.vt_pinned_is_pinned(_h) != 0;
+
+    public Span<byte> AsBytes() => new Span<byte>((void*)Data, checked((int)Size));
+    public Span<float> AsFloats() => new Span<float>((void*)Data, checked((int)(Size / sizeof(float))));
+    public Span<int> AsInts() => new Span<int>((void*)Data, checked((int)(Size / sizeof(int))));
+
+    public void Dispose()
+    {
+        if (_h != IntPtr.Zero) { Native.vt_pinned_free(_h); _h = IntPtr.Zero; }
+    }
+}
+
+/// <summary>
+/// Common execution context implemented by both <see cref="Runtime"/> and <see cref="ComputeStream"/>.
+/// Model runners take this interface so the same code can run on the root runtime or on any forked
+/// stream sharing read-only GPU weights.
+/// </summary>
+public interface IExecutionContext
+{
+    string Name { get; }
+    Device Gpu();
+    Device Cpu();
+    int QueueIndex { get; }
+    int QueueCount { get; }
+    void Synchronize();
+    GpuEvent CreateEvent();
+    PinnedBuffer AllocPinned(ulong bytes);
+    void RecordEvent(GpuEvent ev);
+    void WaitEvent(GpuEvent ev);
+    void CopyTensor(Tensor src, Tensor dst);
+    void CopyTensorBytes(Tensor src, ulong srcOffset, Tensor dst, ulong dstOffset, ulong nbytes);
+}
+
+/// <summary>
+/// An independent GPU execution stream spawned from a <see cref="Runtime"/>. Owns its own
+/// backend context (bound to a hardware compute queue) and scheduler while sharing read-only
+/// device weights with zero VRAM duplication. Do not share one stream concurrently across threads.
+/// </summary>
+public sealed class ComputeStream : IExecutionContext, IDisposable
+{
+    internal IntPtr H { get; private set; }
+    public string Name { get; }
+
+    internal ComputeStream(IntPtr handle, string name)
+    {
+        H = handle;
+        Name = name;
+    }
+
+    public Device Gpu() => new Device(VtError.Ptr(Native.vt_stream_gpu(H), "ComputeStream.Gpu"));
+    public Device Cpu() => new Device(VtError.Ptr(Native.vt_stream_cpu(H), "ComputeStream.Cpu"));
+    public int QueueIndex => Native.vt_stream_queue_index(H);
+    public int QueueCount => Native.vt_stream_queue_count(H);
+    public void Synchronize() => Native.vt_stream_synchronize(H);
+    public GpuEvent CreateEvent() => new GpuEvent(VtError.Ptr(Native.vt_stream_create_event(H), "ComputeStream.CreateEvent"));
+    public PinnedBuffer AllocPinned(ulong bytes) => new PinnedBuffer(VtError.Ptr(Native.vt_stream_alloc_pinned(H, (UIntPtr)bytes), "ComputeStream.AllocPinned"));
+    public void RecordEvent(GpuEvent ev) => VtError.Ok(Native.vt_stream_record_event(H, ev.H), "ComputeStream.RecordEvent");
+    public void WaitEvent(GpuEvent ev) => VtError.Ok(Native.vt_stream_wait_event(H, ev.H), "ComputeStream.WaitEvent");
+    public void CopyTensor(Tensor src, Tensor dst) => VtError.Ok(Native.vt_stream_copy_tensor(H, src.Handle, dst.Handle), "ComputeStream.CopyTensor");
+    public void CopyTensorBytes(Tensor src, ulong srcOffset, Tensor dst, ulong dstOffset, ulong nbytes)
+        => VtError.Ok(Native.vt_stream_copy_tensor_bytes(H, src.Handle, (UIntPtr)srcOffset, dst.Handle, (UIntPtr)dstOffset, (UIntPtr)nbytes), "ComputeStream.CopyTensorBytes");
+
+    public void Dispose()
+    {
+        if (H != IntPtr.Zero) { Native.vt_stream_free(H); H = IntPtr.Zero; }
+    }
+}
+
+public sealed class Runtime : IExecutionContext, IDisposable
 {
     internal IntPtr H { get; private set; }
 
@@ -47,6 +142,21 @@ public sealed class Runtime : IDisposable
     public string Name => Marshal.PtrToStringAnsi(Native.vt_runtime_name(H)) ?? "";
     public Device Gpu() => new Device(VtError.Ptr(Native.vt_runtime_gpu(H), "Runtime.Gpu"));
     public Device Cpu() => new Device(VtError.Ptr(Native.vt_runtime_cpu(H), "Runtime.Cpu"));
+    public int QueueIndex => Native.vt_runtime_queue_index(H);
+    public int QueueCount => Native.vt_runtime_queue_count(H);
+    public void Synchronize() => Native.vt_runtime_synchronize(H);
+    public GpuEvent CreateEvent() => new GpuEvent(VtError.Ptr(Native.vt_runtime_create_event(H), "Runtime.CreateEvent"));
+    public PinnedBuffer AllocPinned(ulong bytes) => new PinnedBuffer(VtError.Ptr(Native.vt_runtime_alloc_pinned(H, (UIntPtr)bytes), "Runtime.AllocPinned"));
+    public void RecordEvent(GpuEvent ev) => VtError.Ok(Native.vt_runtime_record_event(H, ev.H), "Runtime.RecordEvent");
+    public void WaitEvent(GpuEvent ev) => VtError.Ok(Native.vt_runtime_wait_event(H, ev.H), "Runtime.WaitEvent");
+    public void CopyTensor(Tensor src, Tensor dst) => VtError.Ok(Native.vt_runtime_copy_tensor(H, src.Handle, dst.Handle), "Runtime.CopyTensor");
+    public void CopyTensorBytes(Tensor src, ulong srcOffset, Tensor dst, ulong dstOffset, ulong nbytes)
+        => VtError.Ok(Native.vt_runtime_copy_tensor_bytes(H, src.Handle, (UIntPtr)srcOffset, dst.Handle, (UIntPtr)dstOffset, (UIntPtr)nbytes), "Runtime.CopyTensorBytes");
+
+    /// <summary>Spawn an independent execution stream on the same physical GPU.
+    /// <paramref name="queueIndex"/> &lt; 0 round-robins across hardware compute queues.</summary>
+    public ComputeStream CreateStream(int queueIndex = -1)
+        => new ComputeStream(VtError.Ptr(Native.vt_runtime_create_stream(H, queueIndex), "Runtime.CreateStream"), Name);
 
     public void Dispose()
     {
@@ -132,46 +242,72 @@ public sealed class Graph : IDisposable
     public Graph(Runtime rt, Device device)
         => Handle = VtError.Ptr(Native.vt_graph_new(rt.H, device.Handle), "Graph");
 
+    public Graph(ComputeStream stream, Device device, ulong maxNodes)
+        => Handle = VtError.Ptr(Native.vt_graph_new_stream_n(stream.H, device.Handle, (UIntPtr)maxNodes), "Graph");
+
+    public Graph(ComputeStream stream, Device device)
+        => Handle = VtError.Ptr(Native.vt_graph_new_stream(stream.H, device.Handle), "Graph");
+
+    public Graph(IExecutionContext exec, Device device, ulong maxNodes)
+        => Handle = exec switch
+        {
+            ComputeStream s => VtError.Ptr(Native.vt_graph_new_stream_n(s.H, device.Handle, (UIntPtr)maxNodes), "Graph"),
+            Runtime r => VtError.Ptr(Native.vt_graph_new_n(r.H, device.Handle, (UIntPtr)maxNodes), "Graph"),
+            _ => throw new ArgumentException($"Unsupported execution context: {exec?.GetType().Name}", nameof(exec)),
+        };
+
+    public Graph(IExecutionContext exec, Device device)
+        => Handle = exec switch
+        {
+            ComputeStream s => VtError.Ptr(Native.vt_graph_new_stream(s.H, device.Handle), "Graph"),
+            Runtime r => VtError.Ptr(Native.vt_graph_new(r.H, device.Handle), "Graph"),
+            _ => throw new ArgumentException($"Unsupported execution context: {exec?.GetType().Name}", nameof(exec)),
+        };
+
     /// <summary>Number of nodes in the captured graph (introspection).</summary>
     public int NodeCount => Native.vt_graph_n_nodes(Handle);
+
+    /// <summary>Force F32 accumulation on MUL_MAT / FLASH_ATTN_EXT nodes (coopmat f32acc). Call before Compute()/AllocStatic().</summary>
+    public void SetMatmulF32Acc(bool on) => Native.vt_graph_set_matmul_f32acc(Handle, on ? 1 : 0);
 
     public void Enter() => Native.vt_graph_enter(Handle);
     public void Exit() => Native.vt_graph_exit(Handle);
 
-    public Tensor Input(long[] shape, byte[] data)
+    public unsafe Tensor Input(long[] shape, ReadOnlySpan<byte> data)
     {
-        var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-        try
+        fixed (byte* p = data)
         {
-            if (Native.vt_graph_input(Handle, shape, shape.Length, pin.AddrOfPinnedObject(),
-                    (UIntPtr)data.Length, out var t) != 0)
-                throw new InvalidOperationException("Graph.Input failed");
+            VtError.Ok(Native.vt_graph_input(Handle, shape, shape.Length, (IntPtr)p,
+                    (UIntPtr)data.Length, out var t), "Graph.Input");
             return new Tensor(t);
         }
-        finally { pin.Free(); }
     }
 
-    public Tensor Input(long[] shape, float[] data)
-    {
-        var bytes = new byte[data.Length * 4];
-        Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
-        return Input(shape, bytes);
-    }
+    public Tensor Input(long[] shape, byte[] data) => Input(shape, data.AsSpan());
 
-    public Tensor InputI32(long[] shape, int[] data)
+    public unsafe Tensor Input(long[] shape, ReadOnlySpan<float> data)
     {
-        var bytes = new byte[data.Length * 4];
-        Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
-        var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-        try
+        fixed (float* p = data)
         {
-            if (Native.vt_graph_input_i32(Handle, shape, shape.Length, pin.AddrOfPinnedObject(),
-                    (UIntPtr)bytes.Length, out var t) != 0)
-                throw new InvalidOperationException("Graph.InputI32 failed");
+            VtError.Ok(Native.vt_graph_input(Handle, shape, shape.Length, (IntPtr)p,
+                    (UIntPtr)(data.Length * sizeof(float)), out var t), "Graph.Input");
             return new Tensor(t);
         }
-        finally { pin.Free(); }
     }
+
+    public Tensor Input(long[] shape, float[] data) => Input(shape, data.AsSpan());
+
+    public unsafe Tensor InputI32(long[] shape, ReadOnlySpan<int> data)
+    {
+        fixed (int* p = data)
+        {
+            VtError.Ok(Native.vt_graph_input_i32(Handle, shape, shape.Length, (IntPtr)p,
+                    (UIntPtr)(data.Length * sizeof(int)), out var t), "Graph.InputI32");
+            return new Tensor(t);
+        }
+    }
+
+    public Tensor InputI32(long[] shape, int[] data) => InputI32(shape, data.AsSpan());
 
     /// <summary>
     /// One-shot compute of the captured graph. NOT for replay: re-running the
@@ -198,32 +334,52 @@ public sealed class Graph : IDisposable
     /// <summary>Replay a statically-allocated graph (see <see cref="AllocStatic"/>).</summary>
     public void ComputeStatic() => VtError.Ok(Native.vt_graph_compute_static(Handle), "Graph.ComputeStatic");
 
-    /// <summary>Update the host data of an already-created input tensor (for replay).</summary>
-    public void SetInput(Tensor tensor, byte[] data)
+    /// <summary>Asynchronously enqueue a statically-allocated graph without blocking for GPU completion.</summary>
+    public void SubmitStatic() => VtError.Ok(Native.vt_graph_submit_static(Handle), "Graph.SubmitStatic");
+
+    /// <summary>Update the host data of an already-created input tensor (zero intermediate byte[] copy).</summary>
+    public unsafe void SetInput(Tensor tensor, ReadOnlySpan<byte> data)
     {
-        var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-        try
-        {
-            if (Native.vt_graph_set_input(Handle, tensor.Handle, pin.AddrOfPinnedObject(),
-                    (UIntPtr)data.Length) != 0)
-                throw new InvalidOperationException("Graph.SetInput failed");
-        }
-        finally { pin.Free(); }
+        fixed (byte* p = data)
+            VtError.Ok(Native.vt_graph_set_input(Handle, tensor.Handle, (IntPtr)p, (UIntPtr)data.Length), "Graph.SetInput");
     }
 
-    public void SetInput(Tensor tensor, float[] data)
+    public void SetInput(Tensor tensor, byte[] data) => SetInput(tensor, data.AsSpan());
+
+    public unsafe void SetInput(Tensor tensor, ReadOnlySpan<float> data)
     {
-        var bytes = new byte[data.Length * 4];
-        Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
-        SetInput(tensor, bytes);
+        fixed (float* p = data)
+            VtError.Ok(Native.vt_graph_set_input(Handle, tensor.Handle, (IntPtr)p, (UIntPtr)(data.Length * sizeof(float))), "Graph.SetInput");
     }
+
+    public void SetInput(Tensor tensor, float[] data) => SetInput(tensor, data.AsSpan());
 
     /// <summary>Update the host data of an already-created I32 input tensor (for replay).</summary>
-    public void SetInput(Tensor tensor, int[] data)
+    public unsafe void SetInput(Tensor tensor, ReadOnlySpan<int> data)
     {
-        var bytes = new byte[data.Length * 4];
-        Buffer.BlockCopy(data, 0, bytes, 0, bytes.Length);
-        SetInput(tensor, bytes);
+        fixed (int* p = data)
+            VtError.Ok(Native.vt_graph_set_input(Handle, tensor.Handle, (IntPtr)p, (UIntPtr)(data.Length * sizeof(int))), "Graph.SetInput");
+    }
+
+    public void SetInput(Tensor tensor, int[] data) => SetInput(tensor, data.AsSpan());
+
+    /// <summary>Directly upload data into an allocated input tensor (zero-copy DMA when backed by <see cref="PinnedBuffer"/>).</summary>
+    public unsafe void UploadInput(Tensor tensor, ReadOnlySpan<byte> data)
+    {
+        fixed (byte* p = data)
+            VtError.Ok(Native.vt_graph_upload_input(Handle, tensor.Handle, (IntPtr)p, (UIntPtr)data.Length), "Graph.UploadInput");
+    }
+
+    public unsafe void UploadInput(Tensor tensor, ReadOnlySpan<float> data)
+    {
+        fixed (float* p = data)
+            VtError.Ok(Native.vt_graph_upload_input(Handle, tensor.Handle, (IntPtr)p, (UIntPtr)(data.Length * sizeof(float))), "Graph.UploadInput");
+    }
+
+    public unsafe void UploadInput(Tensor tensor, ReadOnlySpan<int> data)
+    {
+        fixed (int* p = data)
+            VtError.Ok(Native.vt_graph_upload_input(Handle, tensor.Handle, (IntPtr)p, (UIntPtr)(data.Length * sizeof(int))), "Graph.UploadInput");
     }
 
     public void Dispose()

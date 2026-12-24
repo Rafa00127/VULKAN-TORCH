@@ -592,6 +592,7 @@ extern "C" {
         GGML_OP_SNAKE_BETA,
         GGML_OP_D2S_CROP_ADD,
         GGML_OP_RMS_NORM_GATED,
+        GGML_OP_MOE_GROUP_TOPK,
 
         GGML_OP_COUNT,
     };
@@ -2230,6 +2231,16 @@ extern "C" {
             struct ggml_tensor  * weight,
             struct ggml_tensor  * z,
             float                 eps);
+
+    // Group-limited MoE top-k selection (DeepSeek-V3 / Ling-V3):
+    // returns I32 tensor [top_k, ne1, ne2, ne3] of expert indices per token.
+    GGML_API struct ggml_tensor * ggml_moe_group_topk(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * scores,
+            int32_t               top_k,
+            int32_t               n_group,
+            int32_t               topk_group,
+            int32_t               group_topk_n);
 
     // a: [OC*IC, KD, KH, KW]
     // b: [N*IC, ID, IH, IW]

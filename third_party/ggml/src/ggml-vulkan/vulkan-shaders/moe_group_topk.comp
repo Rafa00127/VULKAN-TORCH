@@ -1,0 +1,95 @@
+#version 450
+
+// DeepSeek-V3 / Ling-V3 group-limited MoE top-k selection:
+//   Input:  src0 = scores_for_routing (F32, nrows * n_experts contiguous)
+//   Output: dst  = topk_ids           (I32, nrows * top_k contiguous)
+
+layout (binding = 0) readonly  buffer X { float data_x[]; };
+layout (binding = 1) writeonly buffer D { int   data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint nrows;
+    uint n_experts;
+    uint top_k;
+    uint n_group;
+    uint topk_group;
+    uint group_topk_n;
+} p;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint row = gl_GlobalInvocationID.x;
+    if (row >= p.nrows) return;
+
+    const uint base = row * p.n_experts;
+    const uint group_size = p.n_experts / p.n_group;
+
+    float g_scores[32];
+    for (uint g = 0u; g < p.n_group; g++) {
+        float t0 = -3.402823466e+38f;
+        float t1 = -3.402823466e+38f;
+        float t2 = -3.402823466e+38f;
+        float t3 = -3.402823466e+38f;
+        const uint g_off = base + g * group_size;
+        for (uint i = 0u; i < group_size; i++) {
+            const float v = data_x[g_off + i];
+            if (v > t0) { t3 = t2; t2 = t1; t1 = t0; t0 = v; }
+            else if (v > t1) { t3 = t2; t2 = t1; t1 = v; }
+            else if (v > t2) { t3 = t2; t2 = v; }
+            else if (v > t3) { t3 = v; }
+        }
+        float gs = t0;
+        if (p.group_topk_n >= 2u) gs += t1;
+        if (p.group_topk_n >= 3u) gs += t2;
+        if (p.group_topk_n >= 4u) gs += t3;
+        g_scores[g] = gs;
+    }
+
+    uint group_mask = 0u;
+    for (uint k = 0u; k < p.topk_group; k++) {
+        float best = -3.402823466e+38f;
+        uint best_g = 0u;
+        bool found = false;
+        for (uint g = 0u; g < p.n_group; g++) {
+            if ((group_mask & (1u << g)) != 0u) continue;
+            if (!found || g_scores[g] > best) {
+                best = g_scores[g];
+                best_g = g;
+                found = true;
+            }
+        }
+        group_mask |= (1u << best_g);
+    }
+
+    float top_v[32];
+    int   top_i[32];
+    for (uint k = 0u; k < p.top_k; k++) {
+        top_v[k] = -3.402823466e+38f;
+        top_i[k] = -1;
+    }
+
+    for (uint g = 0u; g < p.n_group; g++) {
+        if ((group_mask & (1u << g)) == 0u) continue;
+        const uint e_start = g * group_size;
+        for (uint j = 0u; j < group_size; j++) {
+            const uint e = e_start + j;
+            const float v = data_x[base + e];
+            if (top_i[p.top_k - 1u] < 0 || v > top_v[p.top_k - 1u]) {
+                uint pos = p.top_k - 1u;
+                while (pos > 0u && (top_i[pos - 1u] < 0 || v > top_v[pos - 1u])) {
+                    top_v[pos] = top_v[pos - 1u];
+                    top_i[pos] = top_i[pos - 1u];
+                    pos--;
+                }
+                top_v[pos] = v;
+                top_i[pos] = int(e);
+            }
+        }
+    }
+
+    const uint out_base = row * p.top_k;
+    for (uint k = 0u; k < p.top_k; k++) {
+        data_d[out_base + k] = top_i[k];
+    }
+}

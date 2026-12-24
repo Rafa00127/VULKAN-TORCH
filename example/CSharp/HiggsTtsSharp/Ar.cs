@@ -218,7 +218,7 @@ public static class Ar
     }
 
     /// <summary>Run prefill and return the last-position logits flattened [N_CB * CB_VOCAB].</summary>
-    public static float[] PrefillLogits(Runtime rt, Device dev, HiggsWeights w, KvCache kv,
+    public static float[] PrefillLogits(IExecutionContext rt, Device dev, HiggsWeights w, KvCache kv,
                                         int[] promptIds, int[] delayed, int lAudio)
     {
         int l = promptIds.Length;
@@ -248,7 +248,7 @@ public static class Ar
     }
 
     /// <summary>One decode step for a given code vector; returns logits [N_CB * CB_VOCAB].</summary>
-    public static float[] StepLogits(Runtime rt, Device dev, HiggsWeights w, KvCache kv, int[] codes,
+    public static float[] StepLogits(IExecutionContext rt, Device dev, HiggsWeights w, KvCache kv, int[] codes,
                                      int nPast)
     {
         using var g = new Graph(rt, dev);
@@ -269,7 +269,7 @@ public static class Ar
     /// reference C++ (`higgs_backbone_ar`) does: 12 frames per text token + 200.
     /// <paramref name="graphCache"/> captures the decode step once per Lk bucket
     /// and replays it, skipping the per-token re-emission of the ~400-op graph.</summary>
-    public static int[] Generate(Runtime rt, Device dev, HiggsWeights w, int[] promptIds,
+    public static int[] Generate(IExecutionContext rt, Device dev, HiggsWeights w, int[] promptIds,
                                  int[] refCodes, int refRows, out int steps, float temperature = 0.9f,
                                  int seed = 42, int maxSteps = 0, int topk = 50,
                                  bool graphCache = true)
@@ -287,22 +287,24 @@ public static class Ar
     /// in; the tail N_CB steps after the last one emit nothing. Returning false stops
     /// generation there — the client-disconnected / trailing-silence exit, a normal stop
     /// and not an error. Mirrors the reference C++ (higgs_BAR.cpp: `t = all_codes.size() - N`).</summary>
-    public static void GenerateStreaming(Runtime rt, Device dev, HiggsWeights w, int[] promptIds,
+    public static void GenerateStreaming(IExecutionContext rt, Device dev, HiggsWeights w, int[] promptIds,
                                          int[] refCodes, int refRows, float temperature, int seed,
                                          int maxSteps, int topk, bool graphCache,
                                          Func<int[], bool> onFrame)
         => RunSteps(rt, dev, w, promptIds, refCodes, refRows, temperature, seed,
                     maxSteps, topk, graphCache, onFrame);
 
-    /// <summary>Wall time of the prefill in the most recent generation (introspection:
-    /// prefill is the one part of a request that cannot be prepared ahead of the text).</summary>
-    public static double LastPrefillMs { get; private set; }
+    [ThreadStatic]
+    private static double _lastPrefillMs;
+
+    /// <summary>Wall time of the prefill in the most recent generation on this thread.</summary>
+    public static double LastPrefillMs { get => _lastPrefillMs; private set => _lastPrefillMs = value; }
 
     /// <summary>The generation loop itself. <paramref name="onFrame"/> is called once per
     /// completed frame; returning false stops it. The return value is the raw (delay-pattern
     /// reversed) code block — which, when <paramref name="onFrame"/> is null, is the whole
     /// point of the call.</summary>
-    private static int[] RunSteps(Runtime rt, Device dev, HiggsWeights w, int[] promptIds,
+    private static int[] RunSteps(IExecutionContext rt, Device dev, HiggsWeights w, int[] promptIds,
                                   int[] refCodes, int refRows, float temperature, int seed,
                                   int maxSteps, int topk, bool graphCache,
                                   Func<int[], bool>? onFrame)
@@ -392,7 +394,7 @@ public static class Ar
 
     /// <summary>Capture one T=1 decode step with the window pinned to a bucket: nothing
     /// depends on nPast, so the graph can be replayed for every position in it.</summary>
-    private static StepGraph<StepInputs> BuildStep(Runtime rt, Device dev, HiggsWeights w, KvCache kv,
+    private static StepGraph<StepInputs> BuildStep(IExecutionContext rt, Device dev, HiggsWeights w, KvCache kv,
                                                   int lk)
     {
         var g = new Graph(rt, dev);

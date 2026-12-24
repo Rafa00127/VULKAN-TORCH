@@ -11,6 +11,16 @@
 namespace py = pybind11;
 using namespace vt;
 
+static void check_c_contiguous(const py::buffer_info& info, const char* who) {
+    py::ssize_t expected = info.itemsize;
+    for (py::ssize_t i = info.ndim - 1; i >= 0; --i) {
+        if (info.shape[i] > 1 && info.strides[i] != expected) {
+            throw std::runtime_error(std::string(who) + ": buffer must be C-contiguous");
+        }
+        expected *= info.shape[i];
+    }
+}
+
 PYBIND11_MODULE(_vulkantorch, m) {
     m.doc() = "vulkantorch: a minimal PyTorch-style tensor library on ggml-vulkan";
 
@@ -22,7 +32,7 @@ PYBIND11_MODULE(_vulkantorch, m) {
             ggml_backend_load_all();
             ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
             if (dev == nullptr) return false;
-            ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+            ggml_backend_t backend = ggml_backend_dev_init(dev, "queue=0");
             if (backend == nullptr) return false;
             const bool ok = Device(backend, "probe").conv_coopmat();
             ggml_backend_free(backend);
@@ -38,13 +48,121 @@ PYBIND11_MODULE(_vulkantorch, m) {
         .def("conv_coopmat", &Device::conv_coopmat,
              "True when the backend runs the fused conv2d on matrix cores. Only on such "
              "a device does routing a convolution to conv2d_direct beat conv2d/conv2d_tiled.")
+        .def("queue_index", &Device::queue_index,
+             "Hardware compute queue index assigned to this backend (-1 if unknown/CPU).")
+        .def("queue_count", &Device::queue_count,
+             "Total hardware compute queues allocated on this physical device.")
         .def("__repr__", [](const Device& d) { return "Device(" + d.name() + ")"; });
 
+    py::class_<Event>(m, "Event")
+        .def("defined", &Event::defined)
+        .def("synchronize", [](const Event& e) {
+            py::gil_scoped_release release;
+            e.synchronize();
+        }, "Wait on the CPU until GPU work recorded before this event has finished.");
+
+    py::class_<PinnedBuffer>(m, "PinnedBuffer", py::buffer_protocol())
+        .def_buffer([](PinnedBuffer& pb) -> py::buffer_info {
+            return py::buffer_info(
+                pb.data(),
+                sizeof(uint8_t),
+                py::format_descriptor<uint8_t>::format(),
+                1,
+                {static_cast<py::ssize_t>(pb.size())},
+                {sizeof(uint8_t)});
+        })
+        .def_property_readonly("nbytes", &PinnedBuffer::size)
+        .def_property_readonly("is_pinned", &PinnedBuffer::is_pinned)
+        .def("__len__", &PinnedBuffer::size);
+
+    py::class_<Stream>(m, "Stream")
+        .def("name", &Stream::name)
+        .def("gpu", &Stream::gpu)
+        .def("cpu", &Stream::cpu)
+        .def("queue_index", &Stream::queue_index)
+        .def("queue_count", &Stream::queue_count)
+        .def("graph_cache_hits", &Stream::graph_cache_hits)
+        .def("graph_cache_captures", &Stream::graph_cache_captures)
+        .def("synchronize", [](const Stream& s) {
+            py::gil_scoped_release release;
+            s.synchronize();
+        })
+        .def("create_event", &Stream::create_event)
+        .def("alloc_pinned", [](const Stream& s, size_t bytes) {
+            py::gil_scoped_release release;
+            return s.alloc_pinned(bytes);
+        }, py::arg("nbytes"))
+        .def("record_event", [](const Stream& s, Event& ev) {
+            py::gil_scoped_release release;
+            s.record_event(ev);
+        }, py::arg("event"))
+        .def("wait_event", [](const Stream& s, Event& ev) {
+            py::gil_scoped_release release;
+            s.wait_event(ev);
+        }, py::arg("event"))
+        .def("copy_tensor", [](const Stream& s, const Tensor& src, const Tensor& dst) {
+            py::gil_scoped_release release;
+            s.copy_tensor(src, dst);
+        }, py::arg("src"), py::arg("dst"))
+        .def("copy_tensor_bytes",
+             [](const Stream& s, const Tensor& src, size_t src_offset,
+                const Tensor& dst, size_t dst_offset, size_t nbytes) {
+                 py::gil_scoped_release release;
+                 s.copy_tensor_bytes(src, src_offset, dst, dst_offset, nbytes);
+             },
+             py::arg("src"), py::arg("src_offset"), py::arg("dst"), py::arg("dst_offset"),
+             py::arg("nbytes"))
+        .def("__repr__", [](const Stream& s) {
+            return "Stream(" + std::string(s.name()) + ", queue=" +
+                   std::to_string(s.queue_index()) + "/" + std::to_string(s.queue_count()) + ")";
+        });
+
     py::class_<Runtime>(m, "Runtime")
-        .def(py::init<>())
+        .def(py::init<int>(), py::arg("queue_index") = -1)
         .def("name", &Runtime::name)
         .def("gpu", &Runtime::gpu)
-        .def("cpu", &Runtime::cpu);
+        .def("cpu", &Runtime::cpu)
+        .def("create_stream",
+             [](const Runtime& rt, int queue_index) {
+                 py::gil_scoped_release release;
+                 return rt.create_stream(queue_index);
+             },
+             py::arg("queue_index") = -1,
+             "Spawn an independent execution stream on the same physical GPU. "
+             "Streams share device-resident read-only weights with zero duplication.")
+        .def("queue_index", &Runtime::queue_index)
+        .def("queue_count", &Runtime::queue_count)
+        .def("graph_cache_hits", &Runtime::graph_cache_hits)
+        .def("graph_cache_captures", &Runtime::graph_cache_captures)
+        .def("synchronize", [](const Runtime& rt) {
+            py::gil_scoped_release release;
+            rt.synchronize();
+        })
+        .def("create_event", &Runtime::create_event)
+        .def("alloc_pinned", [](const Runtime& rt, size_t bytes) {
+            py::gil_scoped_release release;
+            return rt.alloc_pinned(bytes);
+        }, py::arg("nbytes"))
+        .def("record_event", [](const Runtime& rt, Event& ev) {
+            py::gil_scoped_release release;
+            rt.record_event(ev);
+        }, py::arg("event"))
+        .def("wait_event", [](const Runtime& rt, Event& ev) {
+            py::gil_scoped_release release;
+            rt.wait_event(ev);
+        }, py::arg("event"))
+        .def("copy_tensor", [](const Runtime& rt, const Tensor& src, const Tensor& dst) {
+            py::gil_scoped_release release;
+            rt.copy_tensor(src, dst);
+        }, py::arg("src"), py::arg("dst"))
+        .def("copy_tensor_bytes",
+             [](const Runtime& rt, const Tensor& src, size_t src_offset,
+                const Tensor& dst, size_t dst_offset, size_t nbytes) {
+                 py::gil_scoped_release release;
+                 rt.copy_tensor_bytes(src, src_offset, dst, dst_offset, nbytes);
+             },
+             py::arg("src"), py::arg("src_offset"), py::arg("dst"), py::arg("dst_offset"),
+             py::arg("nbytes"));
 
     py::class_<Tensor>(m, "Tensor")
         .def_property_readonly("shape", &Tensor::shape)
@@ -75,6 +193,13 @@ PYBIND11_MODULE(_vulkantorch, m) {
             }
             return py::bytes(out);
         })
+        .def("read_into", [](const Tensor& t, py::buffer dst) {
+            py::buffer_info info = dst.request(/*writable=*/true);
+            check_c_contiguous(info, "Tensor.read_into");
+            const size_t nbytes = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+            py::gil_scoped_release release;
+            t.to_host_bytes_into(info.ptr, nbytes);
+        }, py::arg("dst"), "Copy tensor bytes directly into a writable C-contiguous buffer (NumPy/PinnedBuffer).")
         .def("mark_output", &Tensor::mark_output)
         .def("backend_name", &Tensor::backend_name)
         .def("__repr__", &Tensor::repr);
@@ -82,6 +207,9 @@ PYBIND11_MODULE(_vulkantorch, m) {
     py::class_<Graph>(m, "Graph")
         .def(py::init<Runtime&, size_t>(), py::arg("runtime"), py::arg("max_nodes") = 16384)
         .def(py::init<Runtime&, Device, size_t>(), py::arg("runtime"), py::arg("device"),
+             py::arg("max_nodes") = 16384)
+        .def(py::init<Stream&, size_t>(), py::arg("stream"), py::arg("max_nodes") = 16384)
+        .def(py::init<Stream&, Device, size_t>(), py::arg("stream"), py::arg("device"),
              py::arg("max_nodes") = 16384)
         .def("enter", &Graph::enter)
         .def("exit", &Graph::exit)
@@ -93,16 +221,20 @@ PYBIND11_MODULE(_vulkantorch, m) {
              py::arg("shape"), py::arg("data"))
         .def(
             "input",
-            [](Graph& g, const std::vector<int64_t>& shape, py::bytes b) {
-                const std::string s = b;
-                return g.input(shape, s.data(), s.size());
+            [](Graph& g, const std::vector<int64_t>& shape, py::buffer b) {
+                py::buffer_info info = b.request();
+                check_c_contiguous(info, "Graph.input");
+                const size_t nbytes = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+                return g.input(shape, info.ptr, nbytes);
             },
             py::arg("shape"), py::arg("data_bytes"))
         .def(
             "input_i32",
-            [](Graph& g, const std::vector<int64_t>& shape, py::bytes b) {
-                const std::string s = b;
-                return g.input_i32(shape, s.data(), s.size());
+            [](Graph& g, const std::vector<int64_t>& shape, py::buffer b) {
+                py::buffer_info info = b.request();
+                check_c_contiguous(info, "Graph.input_i32");
+                const size_t nbytes = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+                return g.input_i32(shape, info.ptr, nbytes);
             },
             py::arg("shape"), py::arg("data_bytes"))
         // graph-cache replay: update a captured input, then compute()
@@ -127,13 +259,42 @@ PYBIND11_MODULE(_vulkantorch, m) {
             py::gil_scoped_release release;   // blocks until the GPU finishes
             g.compute_static();
         })
+        .def("submit_static", [](Graph& g) {
+            py::gil_scoped_release release;   // async submit; synchronize/Event before reading
+            g.submit_static();
+        }, "Asynchronously enqueue a static graph without blocking for GPU completion.")
         .def(
             "set_input",
-            [](Graph& g, const Tensor& t, py::bytes b) {
-                const std::string s = b;
-                g.set_input(t.raw(), s.data(), s.size());
+            [](Graph& g, const Tensor& t, py::buffer b) {
+                py::buffer_info info = b.request();
+                check_c_contiguous(info, "Graph.set_input");
+                const size_t nbytes = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+                g.set_input(t.raw(), info.ptr, nbytes);
             },
-            py::arg("tensor"), py::arg("data_bytes"));
+            py::arg("tensor"), py::arg("data_bytes"))
+        .def(
+            "upload_input",
+            [](Graph& g, const Tensor& t, py::buffer b) {
+                py::buffer_info info = b.request();
+                check_c_contiguous(info, "Graph.upload_input");
+                const size_t nbytes = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+                py::gil_scoped_release release;
+                g.upload_input(t.raw(), info.ptr, nbytes);
+            },
+            py::arg("tensor"), py::arg("data"),
+            "Directly upload a C-contiguous buffer (NumPy/PinnedBuffer/bytes) into an "
+            "allocated input tensor without staging a host copy.")
+        .def(
+            "read_async",
+            [](Graph& g, const Tensor& t, py::buffer dst) {
+                py::buffer_info info = dst.request(/*writable=*/true);
+                check_c_contiguous(info, "Graph.read_async");
+                const size_t nbytes = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+                py::gil_scoped_release release;
+                g.read_async(t.raw(), info.ptr, nbytes);
+            },
+            py::arg("tensor"), py::arg("dst"),
+            "Enqueue an async D2H copy into a writable buffer (zero-copy DMA with PinnedBuffer).");
 
     py::class_<Memory, std::shared_ptr<Memory>>(m, "Memory")
         .def(py::init([](Device dev, size_t bytes) {
@@ -187,6 +348,7 @@ PYBIND11_MODULE(_vulkantorch, m) {
     m.attr("F16") = static_cast<int>(GGML_TYPE_F16);
 
     m.def("matmul", &matmul, py::arg("a"), py::arg("b"));
+    m.def("bmm", &bmm, py::arg("a"), py::arg("b"));
     m.def("mul_mat", &mul_mat, py::arg("a"), py::arg("b"));
     m.def("add", &add, py::arg("a"), py::arg("b"));
     m.def("sub", &sub, py::arg("a"), py::arg("b"));
@@ -287,6 +449,10 @@ PYBIND11_MODULE(_vulkantorch, m) {
     m.def("upsample", &upsample, py::arg("a"), py::arg("scale_factor"), py::arg("mode") = 0);
     m.def("pad", &pad, py::arg("a"), py::arg("p0"), py::arg("p1"), py::arg("p2") = 0,
           py::arg("p3") = 0);
+    m.def("pad_ext", &pad_ext, py::arg("a"), py::arg("lp0"), py::arg("rp0"), py::arg("lp1"),
+          py::arg("rp1"), py::arg("lp2") = 0, py::arg("rp2") = 0, py::arg("lp3") = 0,
+          py::arg("rp3") = 0, py::arg("circular") = false);
+    m.def("pad_reflect_1d", &pad_reflect_1d, py::arg("a"), py::arg("p0"), py::arg("p1"));
     m.def("clamp", &clamp, py::arg("a"), py::arg("min_v"), py::arg("max_v"));
     m.def("conv_transpose_1d", &conv_transpose_1d, py::arg("x"), py::arg("w_perm"),
           py::arg("stride"), py::arg("oc"));
@@ -304,4 +470,11 @@ PYBIND11_MODULE(_vulkantorch, m) {
           py::arg("st"), py::arg("sf"), py::arg("t0"), py::arg("f0"));
     m.def("rms_norm_gated", &rms_norm_gated, py::arg("x"), py::arg("weight"), py::arg("z"),
           py::arg("eps") = 1e-6f);
+    m.def("mul_mat_id", &mul_mat_id, py::arg("weights"), py::arg("b"), py::arg("ids"));
+    m.def("add_id", &add_id, py::arg("a"), py::arg("b"), py::arg("ids"));
+    m.def("argsort", &argsort, py::arg("a"), py::arg("order") = 0);
+    m.def("argsort_top_k", &argsort_top_k, py::arg("a"), py::arg("k"));
+    m.def("top_k", &top_k, py::arg("a"), py::arg("k"));
+    m.def("moe_group_topk", &moe_group_topk, py::arg("scores"), py::arg("top_k"),
+          py::arg("n_group"), py::arg("topk_group"), py::arg("group_topk_n") = 2);
 }
