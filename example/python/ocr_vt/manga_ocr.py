@@ -46,15 +46,19 @@ _IMAGE_THRESHOLD, _IMAGE_BOX_THRESHOLD, _IMAGE_UNCLIP = 0.15, 0.25, 1.4
 _RECOGNITION_HEIGHT = 48
 
 
+_DETECTION_MEAN_TUPLE = (0.485 * 255.0, 0.456 * 255.0, 0.406 * 255.0)
+_DETECTION_INV_STD_CHW = (1.0 / (np.array([0.229, 0.224, 0.225], np.float32) * 255.0))[:, None, None]
+
+
 def _detection_input(image, ratio):
     """按模型步长缩放并执行 ImageNet 原地融合归一化 (BGR uint8 -> [3,h,w])."""
     height, width = image.shape[:2]
     target_h = max(32, int(round(height * ratio / 32) * 32))
     target_w = max(32, int(round(width * ratio / 32) * 32))
-    normalized = cv2.resize(image, (target_w, target_h)).astype(np.float32)
-    normalized -= _DETECTION_MEAN_255
-    normalized *= _DETECTION_INV_STD_255
-    return np.ascontiguousarray(normalized.transpose(2, 0, 1))
+    resized = cv2.resize(image, (target_w, target_h))
+    blob = cv2.dnn.blobFromImage(resized, 1.0, mean=_DETECTION_MEAN_TUPLE, swapRB=False)[0]
+    blob *= _DETECTION_INV_STD_CHW
+    return blob
 
 
 def image_detection_input(image):
@@ -261,9 +265,11 @@ class MangaOcr:
         ent = self._cache.get(key)
         if ent is not None:
             g, x, out, mem = ent
-            g.set_input(x, arr.tobytes())
+            g.upload_input(x, arr)
             g.compute_static()
-            return np.frombuffer(out.to_bytes(), dtype).reshape(list(out.shape))
+            res = np.empty(list(out.shape), dtype)
+            out.read_into(res)
+            return res
 
         mem = mt.Memory(self.dev, arr.nbytes)
         x = mem.tensor(list(arr.shape), arr.tobytes())
@@ -280,12 +286,14 @@ class MangaOcr:
             g.alloc_static()
         except RuntimeError:
             return np.frombuffer(out.to_bytes(), dtype).reshape(list(out.shape))
-        g.set_input(x, arr.tobytes())
+        g.upload_input(x, arr)
         g.compute_static()
         if len(self._cache) >= self._CACHE_MAX:
             self._cache.pop(next(iter(self._cache)))
         self._cache[key] = (g, x, out, mem)
-        return np.frombuffer(out.to_bytes(), dtype).reshape(list(out.shape))
+        res = np.empty(list(out.shape), dtype)
+        out.read_into(res)
+        return res
 
     # ---- public ---------------------------------------------------------------
 

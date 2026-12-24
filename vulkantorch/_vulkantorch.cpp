@@ -453,6 +453,8 @@ PYBIND11_MODULE(_vulkantorch, m) {
           py::arg("rp1"), py::arg("lp2") = 0, py::arg("rp2") = 0, py::arg("lp3") = 0,
           py::arg("rp3") = 0, py::arg("circular") = false);
     m.def("pad_reflect_1d", &pad_reflect_1d, py::arg("a"), py::arg("p0"), py::arg("p1"));
+    m.def("pad_reflect_2d", &pad_reflect_2d, py::arg("a"), py::arg("lp0"), py::arg("rp0"),
+          py::arg("lp1"), py::arg("rp1"));
     m.def("clamp", &clamp, py::arg("a"), py::arg("min_v"), py::arg("max_v"));
     m.def("conv_transpose_1d", &conv_transpose_1d, py::arg("x"), py::arg("w_perm"),
           py::arg("stride"), py::arg("oc"));
@@ -470,6 +472,10 @@ PYBIND11_MODULE(_vulkantorch, m) {
           py::arg("st"), py::arg("sf"), py::arg("t0"), py::arg("f0"));
     m.def("rms_norm_gated", &rms_norm_gated, py::arg("x"), py::arg("weight"), py::arg("z"),
           py::arg("eps") = 1e-6f);
+    m.def("fft_r2c_2d", &fft_r2c_2d, py::arg("a"),
+          "2D real FFT (ortho rfft2): PT [C,H,W] -> PT [2C,Wf,H] block [Re|Im]");
+    m.def("fft_c2r_2d", &fft_c2r_2d, py::arg("a"),
+          "2D inverse real FFT (ortho irfft2): PT [2C,Wf,H] -> PT [C,H,W]");
     m.def("mul_mat_id", &mul_mat_id, py::arg("weights"), py::arg("b"), py::arg("ids"));
     m.def("add_id", &add_id, py::arg("a"), py::arg("b"), py::arg("ids"));
     m.def("argsort", &argsort, py::arg("a"), py::arg("order") = 0);

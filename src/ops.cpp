@@ -634,6 +634,13 @@ Tensor pad_reflect_1d(const Tensor& a, int p0, int p1) {
     return Tensor(r, &g);
 }
 
+Tensor pad_reflect_2d(const Tensor& a, int lp0, int rp0, int lp1, int rp1) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_pad_ext_reflect(g.ctx(), a.raw(), lp0, rp0, lp1, rp1, 0, 0, 0, 0);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
 Tensor clamp(const Tensor& a, float min_v, float max_v) {
     Graph& g = cur();
     ggml_tensor* r = ggml_clamp(g.ctx(), a.raw(), min_v, max_v);
@@ -683,6 +690,20 @@ Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
 Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps) {
     Graph& g = cur();
     ggml_tensor* r = ggml_rms_norm_gated(g.ctx(), x.raw(), weight.raw(), z.raw(), eps);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor fft_r2c_2d(const Tensor& a) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_fft_r2c_2d(g.ctx(), a.raw());
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor fft_c2r_2d(const Tensor& a) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_fft_c2r_2d(g.ctx(), a.raw());
     g.add(r);
     return Tensor(r, &g);
 }

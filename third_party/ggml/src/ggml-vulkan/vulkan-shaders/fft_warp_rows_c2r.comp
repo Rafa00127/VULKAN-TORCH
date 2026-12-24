@@ -1,0 +1,102 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Inverse 2D real FFT, row pass (power-of-two W <= 128, warp-shuffle path):
+// PT [2C, Wf, H] half spectrum -> PT [C, H, W] real. Same contract as
+// fft_rows_c2r.comp. The half-spectrum tile is loaded coalesced into shared
+// memory; each lane rebuilds its A full-spectrum values (Hermitian mirror for
+// k > W/2, DC/Nyquist imaginary forced to zero), transforms in registers and
+// writes the row back coalesced.
+
+#include "fft_warp_common.glsl"
+
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) writeonly buffer D { float dst[]; };
+
+const uint FFT_WF = FFT_N / 2u + 1u;
+const uint FFT_R  = FFT_WG / FFT_B;
+
+shared float fft_sre[FFT_R * FFT_WF];
+shared float fft_sim[FFT_R * FFT_WF];
+
+vec2 load_freq(uint r, uint k) {
+    if (k < FFT_WF) {
+        return vec2(fft_sre[r * FFT_WF + k], fft_sim[r * FFT_WF + k]);
+    }
+    const uint km = FFT_N - k; // Hermitian mirror, 1..Wf-2
+    return vec2(fft_sre[r * FFT_WF + km], -fft_sim[r * FFT_WF + km]);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg  = gl_WorkGroupSize.x;
+    const float sgn = (p.inv != 0u) ? 1.0 : -1.0;
+
+    fft_fill_twiddles(tid, wg, sgn);
+
+    // coalesced load of the [Wf, R] half-spectrum tile into shared
+    const uint c = gl_WorkGroupID.y;
+    for (uint idx = tid; idx < FFT_WF * FFT_R; idx += wg) {
+        const uint kw = idx / FFT_R;
+        const uint r  = idx - kw * FFT_R;
+        const uint hh = gl_WorkGroupID.x * FFT_R + r;
+        float re = 0.0;
+        float im = 0.0;
+        if (hh < p.H) {
+            re = src[(c * p.Wf + kw) * p.H + hh];
+            im = src[((p.C + c) * p.Wf + kw) * p.H + hh];
+            if (kw == 0u || kw == FFT_WF - 1u) {
+                im = 0.0;
+            }
+        }
+        fft_sre[r * FFT_WF + kw] = re;
+        fft_sim[r * FFT_WF + kw] = im;
+    }
+
+    barrier(); // twiddles + staging ready
+
+    const uint pl    = gl_SubgroupInvocationID % FFT_B;
+    const uint sbase = gl_SubgroupInvocationID - pl;
+    const uint g     = (gl_SubgroupID * gl_SubgroupSize + sbase) / FFT_B;
+    const uint h     = gl_WorkGroupID.x * FFT_R + g;
+    const bool ok    = h < p.H;
+
+    // lane pl owns spectrum frequencies k = A*pl + j
+    const uint k0 = FFT_A * pl;
+    fft_lane4 x;
+    x.v0 = load_freq(g, k0);
+    x.v1 = vec2(0.0); x.v2 = vec2(0.0); x.v3 = vec2(0.0);
+    if (FFT_A > 1u) {
+        x.v1 = load_freq(g, k0 + 1u);
+    }
+    if (FFT_A > 2u) {
+        x.v2 = load_freq(g, k0 + 2u);
+        x.v3 = load_freq(g, k0 + 3u);
+    }
+
+    const uint br = fft_brev(pl);
+    x.v0 = fft_warp_b(x.v0, pl, sbase, br);
+    if (FFT_A > 1u) {
+        x.v1 = fft_warp_b(x.v1, pl, sbase, br);
+    }
+    if (FFT_A > 2u) {
+        x.v2 = fft_warp_b(x.v2, pl, sbase, br);
+        x.v3 = fft_warp_b(x.v3, pl, sbase, br);
+    }
+    x = fft_finish_lane(x, pl, sgn);
+
+    // output: slot k1 of lane pl is time sample n = pl + B*k1 -> real part only
+    if (ok) {
+        const float sc = p.scale;
+        const uint obase = (c * p.H + h) * p.W;
+        dst[obase + pl] = x.v0.x * sc;
+        if (FFT_A > 1u) {
+            dst[obase + pl + FFT_B] = x.v1.x * sc;
+        }
+        if (FFT_A > 2u) {
+            dst[obase + pl + 2u * FFT_B] = x.v2.x * sc;
+            dst[obase + pl + 3u * FFT_B] = x.v3.x * sc;
+        }
+    }
+}

@@ -33,6 +33,12 @@ layout(binding = 2) writeonly buffer D {
     D_TYPE dst_data[];
 };  // dst - result:    [OW, OH, Cout, N]
 
+#if defined(COOPMAT) && !defined(SPLIT_K) && !defined(TRANSPOSE)
+layout(binding = 3) readonly buffer Bias {
+    float bias_data[];
+};  // optional per-channel bias [Cout] when p.has_bias != 0
+#endif
+
 layout(push_constant) uniform parameter {
     // I/O channels, batch size
     uint32_t Cout;
@@ -63,6 +69,9 @@ layout(push_constant) uniform parameter {
     uint32_t OWOHmp; uint32_t OWOHL;
     // split-K variant only (SPLIT_K): number of CRS-block splits, grid.z = split id
     uint32_t split_k;
+    // cm1 fused epilogue (non-split-K, non-transpose): has_bias (0/1), act_type (0=none, 1=ReLU, 2=SiLU)
+    uint32_t has_bias;
+    uint32_t act_type;
 }
 
 p;
@@ -394,11 +403,15 @@ void main() {
 #ifndef TRANSPOSE
                 uint32_t roff = cin * p.nb12 + kh * d1 * p.nb11 + kw * d0;
                 bool row_fast = false;
-                if (b_dense && b_same_row && b_all_ok && cok) {
-                    const uint32_t H_idx   = b_h0[0] + kh * d1;
-                    const uint32_t W_first = b_w0[0] + kw * d0;
-                    const uint32_t W_last  = b_w0[B_V - 1] + kw * d0;
-                    row_fast = (H_idx < p.H) && (max(W_first, W_last) < p.W);
+                if (b_dense && b_all_ok && cok) {
+                    if (p0 == 0u && p1 == 0u) {
+                        row_fast = true;
+                    } else if (b_same_row) {
+                        const uint32_t H_idx   = b_h0[0] + kh * d1;
+                        const uint32_t W_first = b_w0[0] + kw * d0;
+                        const uint32_t W_last  = b_w0[B_V - 1] + kw * d0;
+                        row_fast = (H_idx < p.H) && (max(W_first, W_last) < p.W);
+                    }
                 }
                 if (row_fast) {
                     [[unroll]] for (uint j = 0; j < B_V; j++) v[j] = src_data[b_sb[j] + roff];
@@ -619,10 +632,21 @@ void main() {
                     const uint OW_idx = NPQ_idx - N_idx * ohw - OH_idx * p.OW;
                     const uint dst_idx = OW_idx + OH_idx * p.nb1 + K_idx * p.nb2 + N_idx * p.nb3;
                     if (K_idx < K && NPQ_idx < NPQ) {
+                        float val = Cst[stage + col * TM + row];
 #ifdef SPLIT_K
-                        dst_data[split_id * n_elems_out + dst_idx] = D_TYPE(Cst[stage + col * TM + row]);
+                        dst_data[split_id * n_elems_out + dst_idx] = D_TYPE(val);
 #else
-                        dst_data[dst_idx] = D_TYPE(Cst[stage + col * TM + row]);
+#ifndef TRANSPOSE
+                        if (p.has_bias != 0u) {
+                            val += bias_data[K_idx];
+                        }
+                        if (p.act_type == 1u) {
+                            val = max(val, 0.0);
+                        } else if (p.act_type == 2u) {
+                            val = val / (1.0 + exp(-val));
+                        }
+#endif
+                        dst_data[dst_idx] = D_TYPE(val);
 #endif
                     }
                 }

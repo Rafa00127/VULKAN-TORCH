@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Complex 1D FFT along H (power-of-two H <= 128, warp-shuffle path) on a
+// PT [2C, Wf, H] tensor in block [Re | Im] layout. Same contract as
+// fft_cols_c2c.comp (direction from p.inv, 1/sqrt(H) scale). One workgroup
+// handles FFT_R = FFT_WG / FFT_B consecutive kw columns of one channel; the
+// transform stays in registers and the output writes are coalesced along H.
+
+#include "fft_warp_common.glsl"
+
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) writeonly buffer D { float dst[]; };
+
+const uint FFT_R = FFT_WG / FFT_B;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg  = gl_WorkGroupSize.x;
+    const float sgn = (p.inv != 0u) ? 1.0 : -1.0;
+
+    fft_fill_twiddles(tid, wg, sgn);
+
+    const uint pl    = gl_SubgroupInvocationID % FFT_B;
+    const uint sbase = gl_SubgroupInvocationID - pl;
+    const uint g     = (gl_SubgroupID * gl_SubgroupSize + sbase) / FFT_B;
+    const uint kw    = gl_WorkGroupID.x * FFT_R + g;
+    const uint c     = gl_WorkGroupID.y;
+    const bool ok    = kw < p.Wf;
+
+    // lane pl owns time samples h = A*pl + j of this column
+    fft_lane4 x;
+    x.v0 = vec2(0.0); x.v1 = vec2(0.0); x.v2 = vec2(0.0); x.v3 = vec2(0.0);
+    const uint re_base = (c * p.Wf + kw) * p.H;
+    const uint im_base = ((p.C + c) * p.Wf + kw) * p.H;
+    if (ok) {
+        const uint h0 = FFT_A * pl;
+        x.v0 = vec2(src[re_base + h0], src[im_base + h0]);
+        if (FFT_A > 1u) {
+            x.v1 = vec2(src[re_base + h0 + 1u], src[im_base + h0 + 1u]);
+        }
+        if (FFT_A > 2u) {
+            x.v2 = vec2(src[re_base + h0 + 2u], src[im_base + h0 + 2u]);
+            x.v3 = vec2(src[re_base + h0 + 3u], src[im_base + h0 + 3u]);
+        }
+    }
+
+    barrier(); // twiddle table ready
+
+    const uint br = fft_brev(pl);
+    x.v0 = fft_warp_b(x.v0, pl, sbase, br);
+    if (FFT_A > 1u) {
+        x.v1 = fft_warp_b(x.v1, pl, sbase, br);
+    }
+    if (FFT_A > 2u) {
+        x.v2 = fft_warp_b(x.v2, pl, sbase, br);
+        x.v3 = fft_warp_b(x.v3, pl, sbase, br);
+    }
+    x = fft_finish_lane(x, pl, sgn);
+
+    // output frequency k = pl + B*k1 -> memory position k along H
+    if (ok) {
+        const float sc = p.scale;
+        uint k = pl;
+        dst[re_base + k] = x.v0.x * sc;
+        dst[im_base + k] = x.v0.y * sc;
+        if (FFT_A > 1u) {
+            k = pl + FFT_B;
+            dst[re_base + k] = x.v1.x * sc;
+            dst[im_base + k] = x.v1.y * sc;
+        }
+        if (FFT_A > 2u) {
+            k = pl + 2u * FFT_B;
+            dst[re_base + k] = x.v2.x * sc;
+            dst[im_base + k] = x.v2.y * sc;
+            k = pl + 3u * FFT_B;
+            dst[re_base + k] = x.v3.x * sc;
+            dst[im_base + k] = x.v3.y * sc;
+        }
+    }
+}

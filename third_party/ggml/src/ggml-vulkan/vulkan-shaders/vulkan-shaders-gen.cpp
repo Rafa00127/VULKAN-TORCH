@@ -1020,6 +1020,15 @@ void process_shaders() {
 
     string_to_spv("snake_1d_f32", "snake_1d.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("snake_1d_tm_f32", "snake_1d.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"SNAKE_1D_TM", "1"}});
+    // 2D real FFT (GGML_OP_FFT_R2C / GGML_OP_FFT_C2R): mixed-radix Stockham
+    // row/column kernels; transform length N is a specialization constant.
+    string_to_spv("fft_rows_r2c", "fft_rows_r2c.comp", {});
+    string_to_spv("fft_cols_c2c", "fft_cols_c2c.comp", {});
+    string_to_spv("fft_rows_c2r", "fft_rows_c2r.comp", {});
+    // warp-shuffle fast path for power-of-two transform lengths <= 128
+    string_to_spv("fft_warp_rows_r2c", "fft_warp_rows_r2c.comp", {});
+    string_to_spv("fft_warp_cols_c2c", "fft_warp_cols_c2c.comp", {});
+    string_to_spv("fft_warp_rows_c2r", "fft_warp_rows_c2r.comp", {});
     string_to_spv("snake_beta_f32", "snake_beta.comp", {});
     string_to_spv("d2s_crop_add_f32", "d2s_crop_add.comp", {});
     string_to_spv("rms_norm_gated_f32", "rms_norm_gated.comp", {});

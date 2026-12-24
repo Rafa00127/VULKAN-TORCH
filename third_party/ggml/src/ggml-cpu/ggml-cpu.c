@@ -1945,6 +1945,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_moe_group_topk(params, tensor);
             } break;
+        case GGML_OP_FFT_R2C:
+            {
+                ggml_compute_forward_fft_r2c(params, tensor);
+            } break;
+        case GGML_OP_FFT_C2R:
+            {
+                ggml_compute_forward_fft_c2r(params, tensor);
+            } break;
         case GGML_OP_CONV_1D:
             {
                 ggml_compute_forward_conv_1d(params, tensor);
@@ -2386,6 +2394,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_D2S_CROP_ADD:
         case GGML_OP_RMS_NORM_GATED:
         case GGML_OP_MOE_GROUP_TOPK:
+        case GGML_OP_FFT_R2C:
+        case GGML_OP_FFT_C2R:
         case GGML_OP_CONV_2D:
         case GGML_OP_CONV_3D:
         case GGML_OP_CONV_2D_DW:
@@ -2930,6 +2940,16 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_CONV_1D:
                     // no work buffer needed — direct convolution
                     break;
+                case GGML_OP_FFT_R2C:
+                    // writes the intermediate spectrum in place into dst
+                    break;
+                case GGML_OP_FFT_C2R:
+                    {
+                        // column-pass intermediate has the same shape as src0
+                        cur = (size_t) node->src[0]->ne[0] *
+                                    node->src[0]->ne[1] *
+                                    node->src[0]->ne[2] * sizeof(float);
+                    } break;
                 case GGML_OP_CONV_2D:
                 case GGML_OP_CONV_3D:
                     {

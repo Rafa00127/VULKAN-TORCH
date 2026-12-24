@@ -1090,9 +1090,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "D2S_CROP_ADD",
     "RMS_NORM_GATED",
     "MOE_GROUP_TOPK",
+    "FFT_R2C",
+    "FFT_C2R",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1212,9 +1214,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "d2s_crop_add(h, s, bias)",
     "rms_norm_gated(x, w, z)",
     "moe_group_topk(scores)",
+    "fft_r2c_2d(x)",
+    "fft_c2r_2d(x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4645,6 +4649,84 @@ struct ggml_tensor * ggml_d2s_crop_add(
     return result;
 }
 
+// ggml_fft_r2c_2d / ggml_fft_c2r_2d
+
+// Factor n into 2/3/5/7; returns false when another prime factor remains.
+static bool ggml_fft_factor_2357(int64_t n, int32_t out[4]) {
+    static const int primes[4] = { 2, 3, 5, 7 };
+    for (int p = 0; p < 4; ++p) {
+        out[p] = 0;
+        while (n % primes[p] == 0) {
+            n /= primes[p];
+            out[p]++;
+        }
+    }
+    return n == 1;
+}
+
+struct ggml_tensor * ggml_fft_r2c_2d(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    GGML_ASSERT(a != NULL);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a));
+    GGML_ASSERT(a->ne[3] == 1);
+    const int64_t W = a->ne[0];
+    const int64_t H = a->ne[1];
+    const int64_t C = a->ne[2];
+    GGML_ASSERT(W >= 2 && H >= 2 && C >= 1);
+    GGML_ASSERT((W % 2) == 0);
+    GGML_ASSERT(W <= GGML_FFT_MAX_N && H <= GGML_FFT_MAX_N);
+
+    int32_t rc[4], cc[4];
+    GGML_ASSERT(ggml_fft_factor_2357(W, rc));
+    GGML_ASSERT(ggml_fft_factor_2357(H, cc));
+
+    const int64_t ne[4] = { H, W / 2 + 1, 2 * C, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (fft_r2c)", a->name);
+
+    int32_t params[8] = { rc[0], rc[1], rc[2], rc[3], cc[0], cc[1], cc[2], cc[3] };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_FFT_R2C;
+    result->src[0] = a;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_fft_c2r_2d(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    GGML_ASSERT(a != NULL);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a));
+    GGML_ASSERT(a->ne[3] == 1);
+    const int64_t H  = a->ne[0];
+    const int64_t Wf = a->ne[1];
+    const int64_t C2 = a->ne[2];
+    GGML_ASSERT(Wf >= 3 && H >= 2 && (C2 % 2) == 0);
+    const int64_t C = C2 / 2;
+    const int64_t W = 2 * (Wf - 1);
+    GGML_ASSERT(W <= GGML_FFT_MAX_N && H <= GGML_FFT_MAX_N);
+
+    int32_t rc[4], cc[4];
+    GGML_ASSERT(ggml_fft_factor_2357(W, rc));
+    GGML_ASSERT(ggml_fft_factor_2357(H, cc));
+
+    const int64_t ne[4] = { W, H, C, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (fft_c2r)", a->name);
+
+    int32_t params[8] = { rc[0], rc[1], rc[2], rc[3], cc[0], cc[1], cc[2], cc[3] };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_FFT_C2R;
+    result->src[0] = a;
+
+    return result;
+}
+
 // ggml_rms_norm_gated
 
 struct ggml_tensor * ggml_rms_norm_gated(
@@ -5547,6 +5629,25 @@ struct ggml_tensor * ggml_pad_ext_circular(
         ) {
     struct ggml_tensor * result = ggml_pad_ext(ctx, a, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3);
     ggml_set_op_params_i32(result, 8, 1); // circular
+    return result;
+}
+
+// ggml_pad_ext_reflect
+
+struct ggml_tensor * ggml_pad_ext_reflect(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                  lp0,
+        int                  rp0,
+        int                  lp1,
+        int                  rp1,
+        int                  lp2,
+        int                  rp2,
+        int                  lp3,
+        int                  rp3
+        ) {
+    struct ggml_tensor * result = ggml_pad_ext(ctx, a, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3);
+    ggml_set_op_params_i32(result, 8, 2); // reflect
     return result;
 }
 

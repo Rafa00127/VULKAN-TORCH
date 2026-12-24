@@ -59,9 +59,10 @@ def conv2d_router(x, w, b=None, sh=1, sw=1, p=1, d=1, pw=None, n_tiles=0):
             (kh, kw) != (3, 3) and
             (x.shape[1] + 2 * p - (kh - 1) * d) * (x.shape[2] + 2 * pw - (kw - 1) * d)
             >= _FUSED_MIN_SPATIAL)
+    b3 = mt.reshape(b, [w.shape[0], 1, 1]) if b is not None else None
     y = (mt.conv2d_direct(w, x, sw, sh, pw, p, d, d) if fused else
          mt.conv2d_tiled(w, x, sw, sh, pw, p, d, d, n_tiles))
-    return _cadd(y, b, w.shape[0]) if b is not None else y
+    return mt.add(y, b3) if b3 is not None else y
 
 
 def conv(x, w, b, sh=1, sw=1, p=1, d=1, pw=None):
@@ -111,9 +112,9 @@ def layernorm_affine(x, w, b, eps):
 
 
 def global_avg_pool(x):
-    """[C,H,W] -> [C,1,1] via avg-pool with a full-size kernel."""
-    _, h, w = x.shape
-    return mt.pool_2d(x, 1, w, h, w, h)
+    """[C,H,W] -> [C,1,1] via parallel row reduction (avoids single-wavefront 1x1 pool_2d)."""
+    c, h, w = x.shape
+    return mt.reshape(mt.scale(mt.sum_rows(mt.reshape(x, [c, h * w])), 1.0 / (h * w)), [c, 1, 1])
 
 
 def maxpool2d(x, k=2, s=1):

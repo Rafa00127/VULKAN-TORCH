@@ -6397,6 +6397,220 @@ void ggml_compute_forward_d2s_crop_add(const ggml_compute_params* params, ggml_t
     }
 }
 
+// ggml_fft_r2c_2d / ggml_fft_c2r_2d (CPU reference implementation)
+//
+// Same mixed-radix Stockham decomposition as the Vulkan kernels, radix counts
+// in op_params (2,3,5,7 for the row length then for the column length). Kept
+// simple and scalar; used by the CPU backend and as a cross-check reference.
+
+static void ggml_fft_stockham_cpu(
+        float* ar, float* ai, float* br, float* bi, float* twr, float* twi,
+        int N, const int32_t counts[4], bool inv, float scale) {
+    const float sgn = inv ? 1.0f : -1.0f;
+    const float two_pi = 6.283185307179586476925286766559f;
+    for (int t = 0; t < N; ++t) {
+        const float a = sgn * two_pi * (float)t / (float)N;
+        twr[t] = cosf(a);
+        twi[t] = sinf(a);
+    }
+    float* sr = ar;
+    float* si = ai;
+    float* dr = br;
+    float* di = bi;
+    int m = 1;
+    int l = N;
+    static const int radices[4] = { 2, 3, 5, 7 };
+    for (int pi = 0; pi < 4; ++pi) {
+        const int rad = radices[pi];
+        for (int rep = 0; rep < counts[pi]; ++rep) {
+            l /= rad;
+            const int nwork = m * l;
+            for (int w = 0; w < nwork; ++w) {
+                const int k = w / l;
+                const int j = w - k * l;
+                const int ib = k * (rad * l) + j;
+                float xr[7], xi[7];
+                for (int q = 0; q < rad; ++q) {
+                    xr[q] = sr[ib + q * l];
+                    xi[q] = si[ib + q * l];
+                }
+                for (int k1 = 0; k1 < rad; ++k1) {
+                    float sumr = 0.0f;
+                    float sumi = 0.0f;
+                    for (int q = 0; q < rad; ++q) {
+                        const float ang = sgn * two_pi * (float)((q * k1) % rad) / (float)rad;
+                        const float c = cosf(ang);
+                        const float s = sinf(ang);
+                        sumr += xr[q] * c - xi[q] * s;
+                        sumi += xr[q] * s + xi[q] * c;
+                    }
+                    const int ti = j * k1 * m;
+                    const float c = twr[ti];
+                    const float s = twi[ti];
+                    const int oi = w + m * l * k1;
+                    dr[oi] = sumr * c - sumi * s;
+                    di[oi] = sumr * s + sumi * c;
+                }
+            }
+            float* t = sr; sr = dr; dr = t;
+            t = si; si = di; di = t;
+            m *= rad;
+        }
+    }
+    for (int i = 0; i < N; ++i) {
+        ar[i] = sr[i] * scale;
+        ai[i] = si[i] * scale;
+    }
+}
+
+void ggml_compute_forward_fft_r2c(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->ne[3] == 1);
+
+    const int W  = (int) src0->ne[0];
+    const int H  = (int) src0->ne[1];
+    const int C  = (int) src0->ne[2];
+    const int Wf = W / 2 + 1;
+    GGML_ASSERT(W <= GGML_FFT_MAX_N && H <= GGML_FFT_MAX_N);
+    GGML_ASSERT((int) dst->ne[0] == H && (int) dst->ne[1] == Wf && (int) dst->ne[2] == 2 * C);
+
+    const int32_t* op = (const int32_t*) dst->op_params;
+    const int32_t row_counts[4] = { op[0], op[1], op[2], op[3] };
+    const int32_t col_counts[4] = { op[4], op[5], op[6], op[7] };
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const float* x = (const float*) src0->data;
+    float* y = (float*) dst->data;
+
+    float ar[GGML_FFT_MAX_N], ai[GGML_FFT_MAX_N];
+    float br[GGML_FFT_MAX_N], bi[GGML_FFT_MAX_N];
+    float twr[GGML_FFT_MAX_N], twi[GGML_FFT_MAX_N];
+
+    const float scW = 1.0f / sqrtf((float) W);
+    const float scH = 1.0f / sqrtf((float) H);
+
+    // pass 1: real FFT along rows -> half spectrum in [2C, Wf, H]
+    const int64_t total_rows = (int64_t) C * H;
+    for (int64_t idx = ith; idx < total_rows; idx += nth) {
+        const int64_t c = idx / H;
+        const int64_t h = idx - c * H;
+        const float* row = x + (c * H + h) * W;
+        for (int t = 0; t < W; ++t) {
+            ar[t] = row[t];
+            ai[t] = 0.0f;
+        }
+        ggml_fft_stockham_cpu(ar, ai, br, bi, twr, twi, W, row_counts, false, scW);
+        for (int kw = 0; kw < Wf; ++kw) {
+            const float im = (kw == 0 || kw == Wf - 1) ? 0.0f : ai[kw];
+            y[(c * Wf + kw) * H + h] = ar[kw];
+            y[((C + c) * Wf + kw) * H + h] = im;
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // pass 2: complex FFT along columns, in place on the output
+    const int64_t total_cols = (int64_t) C * Wf;
+    for (int64_t idx = ith; idx < total_cols; idx += nth) {
+        const int64_t c = idx / Wf;
+        const int64_t kw = idx - c * Wf;
+        const int64_t re_base = (c * Wf + kw) * H;
+        const int64_t im_base = ((C + c) * Wf + kw) * H;
+        for (int t = 0; t < H; ++t) {
+            ar[t] = y[re_base + t];
+            ai[t] = y[im_base + t];
+        }
+        ggml_fft_stockham_cpu(ar, ai, br, bi, twr, twi, H, col_counts, false, scH);
+        for (int t = 0; t < H; ++t) {
+            y[re_base + t] = ar[t];
+            y[im_base + t] = ai[t];
+        }
+    }
+}
+
+void ggml_compute_forward_fft_c2r(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
+    GGML_ASSERT(src0->ne[3] == 1);
+
+    const int H  = (int) src0->ne[0];
+    const int Wf = (int) src0->ne[1];
+    const int C  = (int) src0->ne[2] / 2;
+    const int W  = 2 * (Wf - 1);
+    GGML_ASSERT(src0->ne[2] == 2 * C);
+    GGML_ASSERT(W <= GGML_FFT_MAX_N && H <= GGML_FFT_MAX_N);
+    GGML_ASSERT((int) dst->ne[0] == W && (int) dst->ne[1] == H && (int) dst->ne[2] == C);
+
+    const int32_t* op = (const int32_t*) dst->op_params;
+    const int32_t row_counts[4] = { op[0], op[1], op[2], op[3] };
+    const int32_t col_counts[4] = { op[4], op[5], op[6], op[7] };
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const float* x = (const float*) src0->data;
+    float* y = (float*) dst->data;
+    float* tmp = (float*) params->wdata;
+    GGML_ASSERT(tmp != NULL);
+
+    float ar[GGML_FFT_MAX_N], ai[GGML_FFT_MAX_N];
+    float br[GGML_FFT_MAX_N], bi[GGML_FFT_MAX_N];
+    float twr[GGML_FFT_MAX_N], twi[GGML_FFT_MAX_N];
+
+    const float scW = 1.0f / sqrtf((float) W);
+    const float scH = 1.0f / sqrtf((float) H);
+
+    // pass 1: inverse complex FFT along columns -> tmp [2C, Wf, H]
+    const int64_t total_cols = (int64_t) C * Wf;
+    for (int64_t idx = ith; idx < total_cols; idx += nth) {
+        const int64_t c = idx / Wf;
+        const int64_t kw = idx - c * Wf;
+        const int64_t re_base = (c * Wf + kw) * H;
+        const int64_t im_base = ((C + c) * Wf + kw) * H;
+        for (int t = 0; t < H; ++t) {
+            ar[t] = x[re_base + t];
+            ai[t] = x[im_base + t];
+        }
+        ggml_fft_stockham_cpu(ar, ai, br, bi, twr, twi, H, col_counts, true, scH);
+        for (int t = 0; t < H; ++t) {
+            tmp[re_base + t] = ar[t];
+            tmp[im_base + t] = ai[t];
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // pass 2: reconstruct the Hermitian row spectrum and inverse FFT along W
+    const int64_t total_rows = (int64_t) C * H;
+    for (int64_t idx = ith; idx < total_rows; idx += nth) {
+        const int64_t c = idx / H;
+        const int64_t h = idx - c * H;
+        for (int t = 0; t < W; ++t) {
+            ar[t] = 0.0f;
+            ai[t] = 0.0f;
+        }
+        for (int kw = 0; kw < Wf; ++kw) {
+            const float vr = tmp[(c * Wf + kw) * H + h];
+            float vi = tmp[((C + c) * Wf + kw) * H + h];
+            if (kw == 0 || kw == Wf - 1) {
+                vi = 0.0f;
+            }
+            ar[kw] = vr;
+            ai[kw] = vi;
+            if (kw > 0 && kw + 1 < Wf) {
+                ar[W - kw] = vr;
+                ai[W - kw] = -vi;
+            }
+        }
+        ggml_fft_stockham_cpu(ar, ai, br, bi, twr, twi, W, row_counts, true, scW);
+        float* row = y + (c * H + h) * W;
+        for (int t = 0; t < W; ++t) {
+            row[t] = ar[t];
+        }
+    }
+}
+
 void ggml_compute_forward_rms_norm_gated(const ggml_compute_params* params, ggml_tensor* dst) {
     const ggml_tensor* x = dst->src[0];
     const ggml_tensor* w = dst->src[1];
@@ -7929,7 +8143,14 @@ void ggml_compute_forward_upscale(const ggml_compute_params* params, ggml_tensor
 
 // ggml_compute_forward_pad
 
-template <bool circular_t>
+static inline int64_t ggml_reflect_coord(int64_t coord, int64_t size) {
+    if (size <= 1) return 0;
+    if (coord < 0) coord = -coord;
+    else if (coord >= size) coord = 2 * size - 2 - coord;
+    return coord < 0 ? 0 : (coord >= size ? size - 1 : coord);
+}
+
+template <int pad_mode_t>
 static void ggml_compute_forward_pad_f32(const ggml_compute_params* params, ggml_tensor* dst) {
     const ggml_tensor* src0 = dst->src[0];
 
@@ -7956,26 +8177,27 @@ static void ggml_compute_forward_pad_f32(const ggml_compute_params* params, ggml
         for (int64_t i1 = ith; i1 < ne1; i1 += nth) {
             for (int64_t i0 = 0; i0 < ne0; ++i0) {
                 for (int64_t i3 = 0; i3 < ne3; ++i3) {
-                    // circular means wrap around on a torus, so x and y loop around
-                    if constexpr (circular_t) {
-                        const int64_t dst_idx = i3 * (ne0 * ne1 * ne2) + i2 * (ne0 * ne1) + i1 * ne0 + i0;
+                    const int64_t dst_idx = i3 * (ne0 * ne1 * ne2) + i2 * (ne0 * ne1) + i1 * ne0 + i0;
+                    if constexpr (pad_mode_t == 1) {
                         const int64_t src_i0 = ggml_wrap_around(i0 - lp0, ne00);
                         const int64_t src_i1 = ggml_wrap_around(i1 - lp1, ne01);
                         const int64_t src_i2 = ggml_wrap_around(i2 - lp2, ne02);
                         const int64_t src_i3 = ggml_wrap_around(i3 - lp3, ne03);
-
                         const int64_t src_idx = src_i3 * nb03 + src_i2 * nb02 + src_i1 * nb01 + src_i0 * nb00;
-
-                        const float* src_ptr = (const float*)((char*)src0->data + src_idx);
-                        dst_ptr[dst_idx] = *src_ptr;
+                        dst_ptr[dst_idx] = *(const float*)((char*)src0->data + src_idx);
+                    } else if constexpr (pad_mode_t == 2) {
+                        const int64_t src_i0 = ggml_reflect_coord(i0 - lp0, ne00);
+                        const int64_t src_i1 = ggml_reflect_coord(i1 - lp1, ne01);
+                        const int64_t src_i2 = ggml_reflect_coord(i2 - lp2, ne02);
+                        const int64_t src_i3 = ggml_reflect_coord(i3 - lp3, ne03);
+                        const int64_t src_idx = src_i3 * nb03 + src_i2 * nb02 + src_i1 * nb01 + src_i0 * nb00;
+                        dst_ptr[dst_idx] = *(const float*)((char*)src0->data + src_idx);
                     } else {
-                        const int64_t dst_idx = i3 * (ne0 * ne1 * ne2) + i2 * (ne0 * ne1) + i1 * ne0 + i0;
                         if ((i0 >= lp0 && i0 < ne0 - rp0) && (i1 >= lp1 && i1 < ne1 - rp1) &&
                             (i2 >= lp2 && i2 < ne2 - rp2) && (i3 >= lp3 && i3 < ne3 - rp3)) {
                             const int64_t src_idx =
                                 (i3 - lp3) * nb03 + (i2 - lp2) * nb02 + (i1 - lp1) * nb01 + (i0 - lp0) * nb00;
-                            const float* src_ptr = (const float*)((char*)src0->data + src_idx);
-                            dst_ptr[dst_idx] = *src_ptr;
+                            dst_ptr[dst_idx] = *(const float*)((char*)src0->data + src_idx);
                         } else {
                             dst_ptr[dst_idx] = 0;
                         }
@@ -7989,13 +8211,15 @@ static void ggml_compute_forward_pad_f32(const ggml_compute_params* params, ggml
 
 void ggml_compute_forward_pad(const ggml_compute_params* params, ggml_tensor* dst) {
     const ggml_tensor* src0 = dst->src[0];
-    const bool circular = (bool)ggml_get_op_params_i32(dst, 8);
+    const int32_t mode = ggml_get_op_params_i32(dst, 8);
     switch (src0->type) {
     case GGML_TYPE_F32: {
-        if (circular) {
-            ggml_compute_forward_pad_f32<true>(params, dst);
+        if (mode == 1) {
+            ggml_compute_forward_pad_f32<1>(params, dst);
+        } else if (mode == 2) {
+            ggml_compute_forward_pad_f32<2>(params, dst);
         } else {
-            ggml_compute_forward_pad_f32<false>(params, dst);
+            ggml_compute_forward_pad_f32<0>(params, dst);
         }
     } break;
     default: {

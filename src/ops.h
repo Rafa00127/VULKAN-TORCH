@@ -163,6 +163,8 @@ Tensor pad_ext(const Tensor& a, int lp0, int rp0, int lp1, int rp1,
                int lp2 = 0, int rp2 = 0, int lp3 = 0, int rp3 = 0, bool circular = false);
 // 1D reflection pad along ggml ne0 (left p0, right p1).
 Tensor pad_reflect_1d(const Tensor& a, int p0, int p1);
+// 2D reflection pad along ggml ne0 (W: lp0, rp0) and ne1 (H: lp1, rp1), single GPU dispatch.
+Tensor pad_reflect_2d(const Tensor& a, int lp0, int rp0, int lp1, int rp1);
 // elementwise clamp  min(a, max) -> [min_v, max_v].
 Tensor clamp(const Tensor& a, float min_v, float max_v);
 
@@ -177,6 +179,12 @@ Tensor snake_beta(const Tensor& x, const Tensor& alpha, const Tensor& inv_beta);
 Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
                     int st, int sf, int t0, int f0);
 Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps = 1e-6f);
+
+// 2D real FFT pair (ortho rfft2 / irfft2). r2c: PT [C,H,W] -> PT [2C,Wf,H]
+// ([all Re | all Im], spatial axes swapped); c2r: inverse back to [C,H,W].
+// Transform lengths must be 7-smooth (factors 2,3,5,7) and <= GGML_FFT_MAX_N.
+Tensor fft_r2c_2d(const Tensor& a);
+Tensor fft_c2r_2d(const Tensor& a);
 
 // MoE routing & indirect expert ops (ggml-vulkan fuses MUL_MAT_ID+ADD_ID+MUL
 // and SOFTMAX/SIGMOID+ARGSORT+VIEW into topk_moe automatically).

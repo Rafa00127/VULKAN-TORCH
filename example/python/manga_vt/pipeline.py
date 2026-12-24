@@ -11,6 +11,7 @@ All models run on vulkantorch (one shared Runtime/Device):
     res = tr.process(bgr, translator=Translator(...))
     tr.render(tr.erase(bgr, regions), regions)     # re-typeset after edits
 """
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -276,8 +277,9 @@ class MangaTranslator:
     def _init_bubbles(self):
         if self._bubbles is None:
             import os
+            stream = self.rt.create_stream() if hasattr(self.rt, "create_stream") else None
             self._bubbles = BubbleSeg(
-                rt=self.rt, device=self.dev,
+                rt=self.rt, device=self.dev, stream=stream,
                 model_path=os.path.join(self.model_dir, _paths.BUBBLE_GGUF))
         return self._bubbles
 
@@ -305,14 +307,34 @@ class MangaTranslator:
 
     def scan(self, bgr):
         h, w = bgr.shape[:2]
-        recs = self.ocr.read_page(bgr)
+        use_bub = bool(self._load_bubbles or self._bubbles)
+        if use_bub and hasattr(self.rt, "create_stream"):
+            # Run OCR (det+rec) and BubbleSeg concurrently on separate Vulkan queues
+            bub_holder = [None, None]
+            bub_seg = self.bubbles
+
+            def _run_bub():
+                try:
+                    bub_holder[0] = bub_seg.segment(bgr)
+                except Exception as exc:
+                    bub_holder[1] = exc
+
+            t_bub = threading.Thread(target=_run_bub)
+            t_bub.start()
+            recs = self.ocr.read_page(bgr)
+            t_bub.join()
+            if bub_holder[1] is not None:
+                raise bub_holder[1]
+            bub_items = bub_holder[0]
+        else:
+            recs = self.ocr.read_page(bgr)
+            bub_items = self.bubbles.segment(bgr) if use_bub else []
         lines = [Line(box=np.asarray(r["box"], np.float32),
                       bbox=_quad_bbox(r["box"]),
                       text=r["text"],
                       score=float(r["score"]),
                       conf=float(r.get("rec_score", 0.0)))
                  for r in recs]
-        bub_items = self.bubbles.segment(bgr) if self._load_bubbles or self._bubbles else []
         bubbles = [Bubble(box=tuple(float(v) for v in it["box"]),
                           score=float(it["score"]),
                           mask=m) for it, m in bub_items]
@@ -480,14 +502,13 @@ class MangaTranslator:
         """Erase pixels where full-page mask>0 with LaMa."""
         return self._lama_patch(bgr, 0, 0, mask)
 
-    def _lama_patch(self, bgr, ox, oy, mask):
-        """LaMa-inpaint pixels where local mask>0 (mask is aligned at page offset
-        (ox, oy)).  Crop window = mask bbox + margin, scaled to INPUT_EDGE,
-        padded to a 128 px bucket (graph reuse), then composited only inside mask."""
+    def _extract_lama_crop(self, bgr, ox, oy, mask):
+        """Build a (y0, y1, x0, x1, crop_s, sub_s, scale, ch, cw, sub_bool) descriptor
+        for one LaMa region without copying the whole page."""
         h, w = bgr.shape[:2]
         ys, xs = np.nonzero(mask)
         if ys.size == 0:
-            return bgr
+            return None
         my0, my1 = oy + int(ys.min()), oy + int(ys.max()) + 1
         mx0, mx1 = ox + int(xs.min()), ox + int(xs.max()) + 1
         margin = max(CONTEXT_MIN, round(max(my1 - my0, mx1 - mx0) * CONTEXT_RATIO))
@@ -499,42 +520,42 @@ class MangaTranslator:
         ix0, iy0 = max(ox, x0), max(oy, y0)
         ix1, iy1 = min(ox + mask.shape[1], x1), min(oy + mask.shape[0], y1)
         if ix1 > ix0 and iy1 > iy0:
-            sub_full[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] =                 mask[iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox]
+            sub_full[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0] = \
+                mask[iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox]
         sub = sub_full > 0
         if not sub.any():
-            return bgr
+            return None
         scale = min(1.0, INPUT_EDGE / max(ch, cw))
-        sh, sw = max(1, round(ch * scale)), max(1, round(cw * scale))
-        # bucket the padded size to 128 px so LaMa graphs are reused across crops
-        ph, pw = ((sh + 127) // 128) * 128, ((sw + 127) // 128) * 128
         if scale < 1.0:
+            sh, sw = max(1, round(ch * scale)), max(1, round(cw * scale))
             crop_s = cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA)
             sub_s = (cv2.resize(sub.astype(np.float32), (sw, sh),
                                 interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8)
         else:
             crop_s, sub_s = crop, sub.astype(np.uint8)
-        rgb = crop_s[:, :, ::-1].astype(np.float32) / 255.0
-        if ph > sh or pw > sw:
-            bh, bw = ph - sh, pw - sw
-            if bh < sh and bw < sw:
-                rgb = cv2.copyMakeBorder(rgb, 0, bh, 0, bw, cv2.BORDER_REFLECT)
-            else:
-                rgb = cv2.copyMakeBorder(rgb, 0, bh, 0, bw, cv2.BORDER_REPLICATE)
-            sub_s = cv2.copyMakeBorder(sub_s, 0, bh, 0, bw, cv2.BORDER_CONSTANT, value=0)
-        out = self.lama.run_rgb(rgb.transpose(2, 0, 1), sub_s.astype(np.float32)[None])
-        out = out[:, :sh, :sw].transpose(1, 2, 0) * 255.0
+        return (y0, y1, x0, x1, crop_s, sub_s, scale, ch, cw, sub)
+
+    def _lama_patch(self, bgr, ox, oy, mask):
+        """LaMa-inpaint pixels where local mask>0 (mask is aligned at page offset (ox, oy))."""
+        job = self._extract_lama_crop(bgr, ox, oy, mask)
+        if job is None:
+            return bgr
+        y0, y1, x0, x1, crop_s, sub_s, scale, ch, cw, sub = job
+        patched = self.lama.inpaint(crop_s, sub_s)
         if scale < 1.0:
-            out = cv2.resize(out, (cw, ch), interpolation=cv2.INTER_LINEAR)
-        res = crop.astype(np.float32)
-        res[sub] = out[sub]
+            patched = cv2.resize(patched, (cw, ch), interpolation=cv2.INTER_LINEAR)
         result = bgr.copy()
-        result[y0:y1, x0:x1] = np.clip(res + 0.5, 0, 255).astype(np.uint8)
+        dst = result[y0:y1, x0:x1]
+        dst[sub] = patched[sub]
         return result
 
     def erase(self, bgr, regions):
-        """Erase all regions that have a translation; returns a new BGR image."""
+        """Erase all regions that have a translation; returns a new BGR image.
+        Solid-fill bubbles are filled immediately; LaMa regions are collected and
+        dispatched together via ``inpaint_batch`` (atlas-packing small crops)."""
         h, w = bgr.shape[:2]
         out = bgr.copy()
+        lama_jobs = []
         for r in regions:
             if r.skip or not r.dst.strip():
                 r.erase_mask = None
@@ -592,7 +613,9 @@ class MangaTranslator:
                     out[em > 0] = color
                 else:
                     r.fill_color = None
-                    out = self._lama_patch(out, bx0, by0, er)
+                    job = self._extract_lama_crop(out, bx0, by0, er)
+                    if job is not None:
+                        lama_jobs.append(job)
                 continue
             # unframed: union of dilated quads; background sampled on a band just
             # outside the erase mask, all inside a local ROI
@@ -605,7 +628,18 @@ class MangaTranslator:
                 sub[em > 0] = color
             else:
                 r.fill_color = None
-                out = self._lama_patch(out, rx0, ry0, em)
+                job = self._extract_lama_crop(out, rx0, ry0, em)
+                if job is not None:
+                    lama_jobs.append(job)
+
+        if lama_jobs:
+            patched_list = self.lama.inpaint_batch([(j[4], j[5]) for j in lama_jobs])
+            for job, patched in zip(lama_jobs, patched_list):
+                y0, y1, x0, x1, _, _, scale, ch, cw, sub = job
+                if scale < 1.0:
+                    patched = cv2.resize(patched, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                dst = out[y0:y1, x0:x1]
+                dst[sub] = patched[sub]
         return out
 
     # -- 5. typeset / render ------------------------------------------------

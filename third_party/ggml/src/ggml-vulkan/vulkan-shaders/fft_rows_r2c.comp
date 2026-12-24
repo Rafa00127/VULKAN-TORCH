@@ -1,0 +1,58 @@
+#version 450
+
+// Forward 2D real FFT, row pass: PT [C, H, W] real -> PT [2C, Wf, H] half
+// spectrum (block layout [all Re | all Im], H innermost so the column pass and
+// the following 1x1 conv are contiguous). Ortho normalization (1/sqrt(W)) is
+// applied here, 1/sqrt(H) in the column pass.
+//
+// A workgroup transforms FFT_T consecutive rows of one channel; the transposed
+// output writes are coalesced across those rows (T consecutive h in memory).
+
+#include "fft_common.glsl"
+
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) writeonly buffer D { float dst[]; };
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wg   = gl_WorkGroupSize.x;
+    const uint slot = tid / FFT_TPT;
+    const uint lane = tid - slot * FFT_TPT;
+    const uint N    = FFT_N; // == p.W
+
+    const uint h0 = gl_WorkGroupID.x * FFT_T;
+    const uint c  = gl_WorkGroupID.y;
+    const uint h  = h0 + slot;
+
+    if (h < p.H) {
+        const uint ibase = (c * p.H + h) * p.W;
+        for (uint t = lane; t < N; t += FFT_TPT) {
+            fft_buf[0][slot][t] = vec2(src[ibase + t], 0.0);
+        }
+    } else {
+        for (uint t = lane; t < N; t += FFT_TPT) {
+            fft_buf[0][slot][t] = vec2(0.0);
+        }
+    }
+
+    fft_exec(slot, lane, tid);
+    const uint cur = (p.r4 + p.r2 + p.r3 + p.r5 + p.r7) & 1u;
+
+    const float sc = p.scale;
+    const uint im_off = p.C * p.Wf * p.H;
+    // coalesced store: idx consecutive -> slot (h) consecutive within one kw
+    for (uint idx = tid; idx < p.Wf * FFT_T; idx += wg) {
+        const uint kw = idx / FFT_T;
+        const uint r  = idx - kw * FFT_T;
+        const uint hh = h0 + r;
+        if (hh < p.H) {
+            vec2 v = fft_buf[cur][r][kw];
+            if (kw == 0u || kw + 1u == p.Wf) {
+                v.y = 0.0; // real DFT: DC and Nyquist are real
+            }
+            const uint o = (c * p.Wf + kw) * p.H + hh;
+            dst[o] = v.x * sc;
+            dst[o + im_off] = v.y * sc;
+        }
+    }
+}

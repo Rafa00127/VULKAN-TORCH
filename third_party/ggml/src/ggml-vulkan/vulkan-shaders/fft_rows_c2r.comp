@@ -1,0 +1,57 @@
+#version 450
+
+// Inverse 2D real FFT, row pass: PT [2C, Wf, H] half spectrum (block layout
+// [all Re | all Im]) -> PT [C, H, W] real. A workgroup handles FFT_T consecutive
+// output rows of one channel: the half-spectrum tile is loaded coalesced across
+// those rows, each slot reconstructs its full Hermitian spectrum (DC/Nyquist
+// imaginary parts forced to zero, k > W/2 conj-mirrored), runs the inverse
+// complex FFT of length W and writes the real part back (coalesced along W).
+// Ortho normalization (1/sqrt(W)) is applied here, 1/sqrt(H) in the column pass.
+
+#include "fft_common.glsl"
+
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) writeonly buffer D { float dst[]; };
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wg   = gl_WorkGroupSize.x;
+    const uint slot = tid / FFT_TPT;
+    const uint lane = tid - slot * FFT_TPT;
+    const uint N    = FFT_N; // == p.W == 2 * (p.Wf - 1)
+
+    const uint h0 = gl_WorkGroupID.x * FFT_T;
+    const uint c  = gl_WorkGroupID.y;
+
+    // coalesced load of the [Wf, FFT_T] half-spectrum tile + Hermitian mirror
+    for (uint idx = tid; idx < p.Wf * FFT_T; idx += wg) {
+        const uint kw = idx / FFT_T;
+        const uint r  = idx - kw * FFT_T;
+        const uint hh = h0 + r;
+        vec2 v = vec2(0.0);
+        if (hh < p.H) {
+            v = vec2(src[(c * p.Wf + kw) * p.H + hh],
+                     src[((p.C + c) * p.Wf + kw) * p.H + hh]);
+            if (kw == 0u || kw + 1u == p.Wf) {
+                v.y = 0.0;
+            }
+        }
+        fft_buf[0][r][kw] = v;
+        if (kw > 0u && kw + 1u < p.Wf) {
+            fft_buf[0][r][N - kw] = vec2(v.x, -v.y);
+        }
+    }
+
+    fft_exec(slot, lane, tid);
+    const uint cur = (p.r4 + p.r2 + p.r3 + p.r5 + p.r7) & 1u;
+
+    const float sc = p.scale;
+    for (uint idx = tid; idx < FFT_T * N; idx += wg) {
+        const uint r  = idx / N;
+        const uint n  = idx - r * N;
+        const uint hh = h0 + r;
+        if (hh < p.H) {
+            dst[(c * p.H + hh) * N + n] = fft_buf[cur][r][n].x * sc;
+        }
+    }
+}

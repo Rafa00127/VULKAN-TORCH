@@ -224,6 +224,8 @@
 #define GGML_MAX_SRC            10
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
+// Max 1D transform length of the 2D FFT ops (shared scratch is 24*N bytes).
+#define GGML_FFT_MAX_N          512
 
 #ifndef GGML_MAX_NAME
 // vulkan-torch: raised from 64 — the IndexTTS 2.5 checkpoint names run to ~74 chars
@@ -593,6 +595,10 @@ extern "C" {
         GGML_OP_D2S_CROP_ADD,
         GGML_OP_RMS_NORM_GATED,
         GGML_OP_MOE_GROUP_TOPK,
+
+        // 2D real FFT pair (ortho-normalized rfft2 / irfft2, block [Re|Im] layout)
+        GGML_OP_FFT_R2C,
+        GGML_OP_FFT_C2R,
 
         GGML_OP_COUNT,
     };
@@ -2242,6 +2248,28 @@ extern "C" {
             int32_t               topk_group,
             int32_t               group_topk_n);
 
+    // 2D real FFT pair, ortho-normalized (numpy rfft2/irfft2 norm='ortho').
+    // Transform lengths W (r2c) / H, and H (c2r) / W must be 7-smooth
+    // (factors 2,3,5,7) and <= GGML_FFT_MAX_N; the factorizations are stored in
+    // op_params by the constructors.
+    //
+    // ggml_fft_r2c_2d: a ne=[W, H, C, 1] (PT [C, H, W], real) ->
+    //                  dst ne=[H, Wf, 2C, 1] (PT [2C, Wf, H], Wf=W/2+1), complex
+    //                  half spectrum in block layout [all Re | all Im] with H
+    //                  innermost (spatial axes swapped; pointwise 1x1 convs and
+    //                  ggml_fft_c2r_2d both consume this layout directly).
+    // ggml_fft_c2r_2d: inverse of the above, a ne=[H, Wf, 2C, 1] ->
+    //                  dst ne=[W, H, C, 1] (PT [C, H, W], real).
+    // Imaginary parts at DC and Nyquist are ignored on the inverse, matching
+    // numpy irfft2.
+    GGML_API struct ggml_tensor * ggml_fft_r2c_2d(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    GGML_API struct ggml_tensor * ggml_fft_c2r_2d(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
     // a: [OC*IC, KD, KH, KW]
     // b: [N*IC, ID, IH, IW]
     // result: [N*OC, OD, OH, OW]
@@ -2465,6 +2493,19 @@ extern "C" {
 
     // pad each dimension with values on the other side of the torus (looping around)
     GGML_API struct ggml_tensor * ggml_pad_ext_circular(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   lp0,
+            int                   rp0,
+            int                   lp1,
+            int                   rp1,
+            int                   lp2,
+            int                   rp2,
+            int                   lp3,
+            int                   rp3);
+
+    // pad each dimension with mirror-reflected border values (PyTorch ReflectionPad semantics)
+    GGML_API struct ggml_tensor * ggml_pad_ext_reflect(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   lp0,

@@ -1,0 +1,50 @@
+#version 450
+
+// Complex 1D FFT along H for a PT [2C, Wf, H] tensor stored in block layout
+// [all Re | all Im] with H innermost. A workgroup transforms FFT_T (c, kw)
+// columns at once; every column's real and imaginary blocks are contiguous H
+// floats, so loads/stores are coalesced. Direction comes from p.inv (0
+// forward, 1 inverse); normalization is 1/sqrt(H).
+
+#include "fft_common.glsl"
+
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) writeonly buffer D { float dst[]; };
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wg   = gl_WorkGroupSize.x;
+    const uint slot = tid / FFT_TPT;
+    const uint lane = tid - slot * FFT_TPT;
+    const uint N    = FFT_N; // == p.H
+
+    const uint kw0 = gl_WorkGroupID.x * FFT_T;
+    const uint c   = gl_WorkGroupID.y;
+    const uint kw  = kw0 + slot;
+
+    if (kw < p.Wf) {
+        const uint re_base = (c * p.Wf + kw) * p.H;
+        const uint im_base = ((p.C + c) * p.Wf + kw) * p.H;
+        for (uint t = lane; t < N; t += FFT_TPT) {
+            fft_buf[0][slot][t] = vec2(src[re_base + t], src[im_base + t]);
+        }
+    } else {
+        for (uint t = lane; t < N; t += FFT_TPT) {
+            fft_buf[0][slot][t] = vec2(0.0);
+        }
+    }
+
+    fft_exec(slot, lane, tid);
+    const uint cur = (p.r4 + p.r2 + p.r3 + p.r5 + p.r7) & 1u;
+
+    const float sc = p.scale;
+    if (kw < p.Wf) {
+        const uint re_base = (c * p.Wf + kw) * p.H;
+        const uint im_base = ((p.C + c) * p.Wf + kw) * p.H;
+        for (uint t = lane; t < N; t += FFT_TPT) {
+            vec2 v = fft_buf[cur][slot][t] * sc;
+            dst[re_base + t] = v.x;
+            dst[im_base + t] = v.y;
+        }
+    }
+}

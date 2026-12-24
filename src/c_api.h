@@ -207,6 +207,8 @@ VT_API void* vt_gated_delta_net(void* q, void* k, void* v, void* g, void* beta, 
 VT_API void* vt_l2_norm(void* a, float eps);
 VT_API void* vt_swiglu_split(void* a, void* b);
 VT_API void* vt_rms_norm_gated(void* x, void* weight, void* z, float eps);
+VT_API void* vt_fft_r2c_2d(void* a);
+VT_API void* vt_fft_c2r_2d(void* a);
 
 // ---- MoE ops ----
 VT_API void* vt_mul_mat_id(void* as, void* b, void* ids);

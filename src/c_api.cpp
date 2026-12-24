@@ -513,6 +513,12 @@ void* vt_swiglu_split(void* a, void* b) {
 void* vt_rms_norm_gated(void* x, void* weight, void* z, float eps) {
     VT_TRY(unwrap(rms_norm_gated(wrap(x), wrap(weight), wrap(z), eps)), nullptr);
 }
+void* vt_fft_r2c_2d(void* a) {
+    VT_TRY(unwrap(fft_r2c_2d(wrap(a))), nullptr);
+}
+void* vt_fft_c2r_2d(void* a) {
+    VT_TRY(unwrap(fft_c2r_2d(wrap(a))), nullptr);
+}
 
 void* vt_mul_mat_id(void* as, void* b, void* ids) {
     VT_TRY(unwrap(mul_mat_id(wrap(as), wrap(b), wrap(ids))), nullptr);
