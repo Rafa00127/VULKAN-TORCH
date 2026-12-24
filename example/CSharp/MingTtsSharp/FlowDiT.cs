@@ -146,6 +146,7 @@ public sealed class AggregatorRunner : IDisposable
     private readonly Tensor _x1In;
     private readonly Tensor _y1Out;
     private readonly float[] _out1Buf;
+    private readonly Dictionary<int, (Graph g, Tensor xIn, Tensor yOut)> _batchPlans = new();
 
     public AggregatorRunner(IExecutionContext exec, IReadOnlyDictionary<string, Tensor> weights,
                             AggregatorConfig cfg, int llmHiddenSize = 1536, bool matmulF32Acc = true)
@@ -230,7 +231,33 @@ public sealed class AggregatorRunner : IDisposable
         }
     }
 
-    public void Dispose() => _g1.Dispose();
+    /// <summary>Cached static-graph batch decode path for continuous batching: <c>[bsz, 64] -> [bsz, 1536]</c>.</summary>
+    public void RunBatchStatic(ReadOnlySpan<float> latentsFlat, int bsz, Span<float> dstFlat)
+    {
+        if (bsz == 1)
+        {
+            _g1.UploadInput(_x1In, latentsFlat);
+            _g1.ComputeStatic();
+            _y1Out.ReadInto(_g1, dstFlat);
+            return;
+        }
+        if (!_batchPlans.TryGetValue(bsz, out var plan))
+        {
+            plan = BuildGraph(bsz: bsz, patchSize: 1);
+            plan.g.AllocStatic();
+            _batchPlans[bsz] = plan;
+        }
+        plan.g.UploadInput(plan.xIn, latentsFlat);
+        plan.g.ComputeStatic();
+        plan.yOut.ReadInto(plan.g, dstFlat);
+    }
+
+    public void Dispose()
+    {
+        _g1.Dispose();
+        foreach (var p in _batchPlans.Values) p.g.Dispose();
+        _batchPlans.Clear();
+    }
 }
 
 /// <summary>
@@ -241,7 +268,7 @@ public sealed class AggregatorRunner : IDisposable
 /// </summary>
 public sealed class FlowDiTRunner : IDisposable
 {
-    private readonly record struct FusedKey(int Steps, int CfgBits, int SwayBits, bool Sde, int SdeScaleBits);
+    private readonly record struct FusedKey(int BatchSize, int Steps, int CfgBits, int SwayBits, bool Sde, int SdeScaleBits);
 
     private sealed class FusedPlan : IDisposable
     {
@@ -300,8 +327,8 @@ public sealed class FlowDiTRunner : IDisposable
 
         if (FusedEuler)
         {
-            // Pre-build the default (10 steps, CFG=2.0, ODE) fused static graph at startup
-            GetOrBuildFused(steps: 10, cfgScale: 2.0f, swaySamplingCoef: -1.0f, sde: false, sigma: 0.25f, temperature: 0.0f);
+            // Pre-build the default (B=1, 10 steps, CFG=2.0, ODE) fused static graph at startup
+            GetOrBuildFused(bszReq: 1, steps: 10, cfgScale: 2.0f, swaySamplingCoef: -1.0f, sde: false, sigma: 0.25f, temperature: 0.0f);
         }
         else
         {
@@ -371,11 +398,12 @@ public sealed class FlowDiTRunner : IDisposable
         return (g, xIn, histIn, cIn, tsinIn, vOut);
     }
 
-    private FusedPlan GetOrBuildFused(int steps, float cfgScale, float swaySamplingCoef,
+    private FusedPlan GetOrBuildFused(int bszReq, int steps, float cfgScale, float swaySamplingCoef,
                                       bool sde, float sigma, float temperature)
     {
         float sdeCoeff = sde ? sigma * MathF.Sqrt(temperature) : 0f;
         var key = new FusedKey(
+            bszReq,
             steps,
             BitConverter.SingleToInt32Bits(cfgScale),
             BitConverter.SingleToInt32Bits(swaySamplingCoef),
@@ -388,7 +416,7 @@ public sealed class FlowDiTRunner : IDisposable
         int hidden = _cfg.HiddenSize;
         var ts = DiTHelpers.GetEpssTimesteps(steps, swaySamplingCoef);
         bool useCfg = !(cfgScale < 1e-5f || MathF.Abs(cfgScale - 1.0f) < 1e-6f);
-        int bsz = useCfg ? 2 : 1;
+        int bsz = useCfg ? 2 * bszReq : bszReq;
 
         // Precompute constant sinusoidal time embeddings [steps, 256] on GPU once
         var tsinAll = new float[steps * 256];
@@ -405,15 +433,15 @@ public sealed class FlowDiTRunner : IDisposable
         var tsinConst = constMem.Tensor(new long[] { steps, 256 }, Ops.F32, tsinBytes);
         var posConst = constMem.Tensor(new long[] { seqLen }, 26 /* GGML_TYPE_I32 */, posBytes);
 
-        // Estimate node capacity: ~500 nodes per Euler step + overhead
-        ulong maxNodes = (ulong)Math.Max(16384, steps * 700 + 2048);
+        // Estimate node capacity: ~550 nodes per Euler step + overhead
+        ulong maxNodes = (ulong)Math.Max(16384, steps * 750 + 2048);
         var g = new Graph(_exec, _gpu, maxNodes);
         g.Enter();
 
-        var y0In = g.Input(new long[] { 1, z }, new float[z]);
-        var histIn = g.Input(new long[] { 1, z }, new float[z]);
-        var cIn = g.Input(new long[] { 1, _llmCondDim }, new float[_llmCondDim]);
-        Tensor? noiseIn = sde ? g.Input(new long[] { steps, z }, new float[steps * z]) : null;
+        var y0In = g.Input(new long[] { bszReq, z }, new float[bszReq * z]);
+        var histIn = g.Input(new long[] { bszReq, z }, new float[bszReq * z]);
+        var cIn = g.Input(new long[] { bszReq, _llmCondDim }, new float[bszReq * _llmCondDim]);
+        Tensor? noiseIn = sde ? g.Input(new long[] { steps, bszReq, z }, new float[steps * bszReq * z]) : null;
 
         const string p = "flowloss.cfm.model";
 
@@ -423,56 +451,76 @@ public sealed class FlowDiTRunner : IDisposable
         tEmbAll = Ops.Silu(tEmbAll);
         tEmbAll = DiTHelpers.LinearBias(tEmbAll, _w[$"{p}.t_embedder.time_mlp.2.weight"], _w[$"{p}.t_embedder.time_mlp.2.bias"]);
 
-        // 2) History embedding: [1, 1024] -> [bsz, 1, 1024]
-        var xHist1 = DiTHelpers.LinearBias(histIn, _w[$"{p}.x_embedder.weight"], _w[$"{p}.x_embedder.bias"]);
-        var xHistB = bsz == 2
-            ? Ops.Repeat(Ops.Reshape(xHist1, new long[] { 1, 1, hidden }), new long[] { 2, 1, hidden })
-            : Ops.Reshape(xHist1, new long[] { hidden });
+        // Helper: stack two [bszReq, hidden] tensors along batch -> [2*bszReq, 1, hidden]
+        // (When bszReq==1, ggml collapses rank to 1 so Concat(..., 0) lays them end-to-end along ne[0],
+        //  which reshapes identically to [2, 1, hidden].)
+        static Tensor StackBatch2(Tensor a, Tensor b, int n, int h)
+        {
+            if (n == 1)
+                return Ops.Reshape(Ops.Concat(Ops.Reshape(a, new long[] { h }), Ops.Reshape(b, new long[] { h }), 0),
+                                   new long[] { 2, 1, h });
+            return Ops.Reshape(Ops.Concat(Ops.Reshape(a, new long[] { n, h }), Ops.Reshape(b, new long[] { n, h }), 0),
+                               new long[] { 2 * n, 1, h });
+        }
 
-        // 3) Conditioning embedding:
-        //    For CFG (bsz=2): row 0 = Linear(c) + b, row 1 = Linear(0) + b = b (exact match!)
+        // 2) History embedding: [bszReq, 1024] -> [bsz, 1, 1024]
+        var xHistFlat = DiTHelpers.LinearBias(histIn, _w[$"{p}.x_embedder.weight"], _w[$"{p}.x_embedder.bias"]);
+        var xHistB = useCfg
+            ? StackBatch2(xHistFlat, xHistFlat, bszReq, hidden)
+            : Ops.Reshape(xHistFlat, new long[] { bszReq, 1, hidden });
+
+        // 3) Conditioning embedding: [bsz, 1, 1024]
+        //    For CFG (bsz = 2*B): rows 0..B-1 = Linear(c) + b, rows B..2B-1 = Linear(0) + b = b
         Tensor cEmbB;
         var cBias = _w[$"{p}.c_embedder.cond_embedder.bias"];
+        var cNullFlat = bszReq == 1
+            ? Ops.Reshape(cBias, new long[] { 1, hidden })
+            : Ops.Repeat(Ops.Reshape(cBias, new long[] { 1, hidden }), new long[] { bszReq, hidden });
         if (useCfg)
         {
-            var cCond = DiTHelpers.LinearBias(cIn, _w[$"{p}.c_embedder.cond_embedder.weight"], cBias); // [1, 1024]
-            var cNull = Ops.Reshape(cBias, new long[] { 1, hidden });
-            cEmbB = Ops.Reshape(Ops.Concat(cCond, cNull, 0), new long[] { 2, 1, hidden });
+            var cCondFlat = DiTHelpers.LinearBias(cIn, _w[$"{p}.c_embedder.cond_embedder.weight"], cBias);
+            cEmbB = StackBatch2(cCondFlat, cNullFlat, bszReq, hidden);
         }
         else if (cfgScale < 1e-5f)
         {
-            cEmbB = Ops.Reshape(cBias, new long[] { hidden });
+            cEmbB = Ops.Reshape(cNullFlat, new long[] { bszReq, 1, hidden });
         }
         else
         {
             cEmbB = Ops.Reshape(
                 DiTHelpers.LinearBias(cIn, _w[$"{p}.c_embedder.cond_embedder.weight"], cBias),
-                new long[] { hidden });
+                new long[] { bszReq, 1, hidden });
         }
 
-        Tensor y = y0In; // [1, 64]
+        Tensor y = y0In; // [bszReq, 64]
         Tensor solLast = y;
 
         for (int s = 0; s < steps; s++)
         {
             float dt = ts[s + 1] - ts[s];
 
-            // Slice s-th timestep embedding [1024]
-            var tEmbS = Ops.Contiguous(Ops.View1d(tEmbAll, hidden, (ulong)((long)s * hidden * 4)));
-            var xNow1 = DiTHelpers.LinearBias(y, _w[$"{p}.x_embedder.weight"], _w[$"{p}.x_embedder.bias"]);
+            // Slice s-th timestep embedding [1024] -> [bsz, 1, 1024]
+            var tEmbS = Ops.Reshape(
+                Ops.Contiguous(Ops.View1d(tEmbAll, hidden, (ulong)((long)s * hidden * 4))),
+                new long[] { 1, 1, hidden });
+            var tEmbB = bsz == 1 ? tEmbS : Ops.Repeat(tEmbS, new long[] { bsz, 1, hidden });
+            var yTokB = Ops.Add(tEmbB, cEmbB);
+
+            var xNowFlat = DiTHelpers.LinearBias(y, _w[$"{p}.x_embedder.weight"], _w[$"{p}.x_embedder.bias"]);
+            var xNowB = useCfg
+                ? StackBatch2(xNowFlat, xNowFlat, bszReq, hidden)
+                : Ops.Reshape(xNowFlat, new long[] { bszReq, 1, hidden });
 
             Tensor seq;
-            if (useCfg)
+            if (bsz == 1)
             {
-                var tEmb2 = Ops.Repeat(Ops.Reshape(tEmbS, new long[] { 1, 1, hidden }), new long[] { 2, 1, hidden });
-                var yTok2 = Ops.Add(tEmb2, cEmbB);
-                var xNow2 = Ops.Repeat(Ops.Reshape(xNow1, new long[] { 1, 1, hidden }), new long[] { 2, 1, hidden });
-                seq = Ops.Concat(Ops.Concat(yTok2, xHistB, 1), xNow2, 1); // [2, 3, 1024]
+                seq = Ops.Concat(
+                    Ops.Concat(Ops.Reshape(yTokB, new long[] { hidden }), Ops.Reshape(xHistB, new long[] { hidden }), 0),
+                    Ops.Reshape(xNowB, new long[] { hidden }), 0);
             }
             else
             {
-                var yTok1 = Ops.Add(tEmbS, cEmbB);
-                seq = Ops.Concat(Ops.Concat(yTok1, xHistB, 0), Ops.Reshape(xNow1, new long[] { hidden }), 0);
+                seq = Ops.Concat(Ops.Concat(yTokB, xHistB, 1), xNowB, 1); // [bsz, 3, 1024]
             }
             seq = Ops.Reshape(seq, new long[] { bsz * seqLen, hidden });
 
@@ -482,25 +530,28 @@ public sealed class FlowDiTRunner : IDisposable
             seq = Ops.Mul(Ops.RmsNorm(seq, 1e-6f), _w[$"{p}.final_layer.norm_final.weight"]);
             seq = DiTHelpers.LinearBias(seq, _w[$"{p}.final_layer.linear.weight"], _w[$"{p}.final_layer.linear.bias"]);
 
-            // Extract token index 2 of each batch item -> condV / nullV [1, 64]
+            // Extract token index 2 of each batch item -> [bsz, z]
+            var vAll = Ops.Reshape(
+                Ops.Contiguous(Ops.View3d(seq, z, 1, bsz, (ulong)(z * 4), (ulong)(seqLen * z * 4), (ulong)(2 * z * 4))),
+                new long[] { bsz, z });
+
             Tensor v;
             if (useCfg)
             {
-                // seq is flat [6, 64]: batch 0 token 2 is row 2; batch 1 token 2 is row 5
-                var condV = Ops.Reshape(Ops.Contiguous(Ops.View1d(seq, z, (ulong)(2 * z * 4))), new long[] { 1, z });
-                var nullV = Ops.Reshape(Ops.Contiguous(Ops.View1d(seq, z, (ulong)(5 * z * 4))), new long[] { 1, z });
+                var condV = Ops.Contiguous(Ops.View2d(vAll, z, bszReq, (ulong)(z * 4), 0));
+                var nullV = Ops.Contiguous(Ops.View2d(vAll, z, bszReq, (ulong)(z * 4), (ulong)((long)bszReq * z * 4)));
                 v = Ops.Add(condV, Ops.Scale(Ops.Sub(condV, nullV), cfgScale));
             }
             else
             {
-                v = Ops.Reshape(Ops.Contiguous(Ops.View1d(seq, z, (ulong)(2 * z * 4))), new long[] { 1, z });
+                v = vAll;
             }
 
             var y1 = Ops.Add(y, Ops.Scale(v, dt));
             solLast = y1;
             if (sde && noiseIn != null && s < steps - 1)
             {
-                var nz = Ops.Reshape(Ops.Contiguous(Ops.View1d(noiseIn, z, (ulong)((long)s * z * 4))), new long[] { 1, z });
+                var nz = Ops.Contiguous(Ops.View2d(noiseIn, z, bszReq, (ulong)(z * 4), (ulong)((long)s * bszReq * z * 4)));
                 y = Ops.Add(y1, Ops.Scale(nz, sdeCoeff * MathF.Sqrt(MathF.Abs(dt))));
             }
             else
@@ -528,6 +579,34 @@ public sealed class FlowDiTRunner : IDisposable
         return plan;
     }
 
+    /// <summary>
+    /// Batched fused EPSS Euler-Maruyama sampler for continuous batching: samples <paramref name="bsz"/>
+    /// independent 64-dim latents in ONE static Vulkan graph (<c>M = 6 * bsz</c> activating coopmat!).
+    /// </summary>
+    public void SampleBatch(
+        int bsz,
+        ReadOnlySpan<float> condFlat,
+        ReadOnlySpan<float> histFlat,
+        ReadOnlySpan<float> y0Flat,
+        Span<float> dstFlat,
+        ReadOnlySpan<float> noisesFlat = default,
+        int steps = 10,
+        float cfgScale = 2.0f,
+        float sigma = 0.25f,
+        float temperature = 0.0f,
+        float swaySamplingCoef = -1.0f)
+    {
+        bool sde = temperature > 0f && sigma > 0f;
+        var plan = GetOrBuildFused(bsz, steps, cfgScale, swaySamplingCoef, sde, sigma, temperature);
+        plan.G.UploadInput(plan.Y0In, y0Flat);
+        plan.G.UploadInput(plan.HistIn, histFlat);
+        plan.G.UploadInput(plan.CIn, condFlat);
+        if (sde && plan.NoiseIn != null)
+            plan.G.UploadInput(plan.NoiseIn, noisesFlat);
+        plan.G.ComputeStatic();
+        plan.SolOut.ReadInto(plan.G, dstFlat);
+    }
+
     /// <summary>Sample one 64-dim acoustic latent via EPSS Euler-Maruyama ODE/SDE.</summary>
     public float[] Sample(
         ReadOnlySpan<float> cond1536,
@@ -546,7 +625,7 @@ public sealed class FlowDiTRunner : IDisposable
         if (FusedEuler)
         {
             bool sde = temperature > 0f && sigma > 0f;
-            var plan = GetOrBuildFused(steps, cfgScale, swaySamplingCoef, sde, sigma, temperature);
+            var plan = GetOrBuildFused(bszReq: 1, steps, cfgScale, swaySamplingCoef, sde, sigma, temperature);
             plan.G.UploadInput(plan.Y0In, y);
             plan.G.UploadInput(plan.HistIn, hist64);
             plan.G.UploadInput(plan.CIn, cond1536);

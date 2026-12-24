@@ -35,8 +35,9 @@ internal static class Cli
         float cfgScale = 2.0f, sigma = 0.25f, temperature = 0.0f;
         int? minSteps = null, maxSteps = null;
         float? stopThreshold = null;
-        int port = 8000, workers = 0, repeats = 1, streamChunk = 4;
-        bool stream = false;
+        int port = 8000, workers = 0, repeats = 1, streamChunk = 4, maxBatch = 8;
+        bool stream = false, staggered = false;
+        string? serveMode = null;
         var voiceSpecs = new List<string>();
 
         var positional = new List<string>();
@@ -75,6 +76,10 @@ internal static class Cli
                 case "--port": port = int.Parse(args[++i]); break;
                 case "--workers":
                 case "--concurrency": workers = int.Parse(args[++i]); break;
+                case "--max-batch":
+                case "--batch": maxBatch = int.Parse(args[++i]); break;
+                case "--mode": serveMode = args[++i].ToLowerInvariant(); break;
+                case "--staggered": staggered = true; break;
                 case "--repeats": repeats = int.Parse(args[++i]); break;
                 case "--stream": stream = true; break;
                 case "--stream-chunk": streamChunk = int.Parse(args[++i]); break;
@@ -89,11 +94,19 @@ internal static class Cli
         // modelDir stays null by default: self-contained GGUF embeds config.json, tokenizer.json, and campplus.*
 
         if (mode is "serve" or "server")
+        {
+            bool useBatch = serveMode != "streams" && (serveMode == "batch" || workers == 0);
             return Server.Run(gguf, modelDir, promptWavs.FirstOrDefault(), promptTexts.FirstOrDefault(),
-                              voiceSpecs, port, workers, maxCtx);
+                              voiceSpecs, port, workers, maxCtx, maxBatch, useBatch);
+        }
 
         if (mode == "bench")
-            return RunBench(gguf, modelDir, workers > 0 ? workers : 2, repeats, maxCtx, seed, cfgScale, flowSteps);
+        {
+            if (serveMode == "streams")
+                return RunBench(gguf, modelDir, workers > 0 ? workers : 2, repeats, maxCtx, seed, cfgScale, flowSteps);
+            return RunBatchBench(gguf, modelDir, workers > 0 ? workers : maxBatch, maxBatch, repeats, maxCtx,
+                                 seed, cfgScale, flowSteps, stream, staggered);
+        }
 
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -215,13 +228,123 @@ internal static class Cli
         return 0;
     }
 
+    private static int RunBatchBench(string gguf, string? modelDir, int concurrency, int maxBatch, int repeats,
+                                     int maxCtx, int seed, float cfgScale, int flowSteps, bool streaming, bool staggered)
+    {
+        using var rootEngine = new MingTtsEngine(gguf, modelDir, maxCtx: maxCtx, loadEncoder: false);
+        Console.WriteLine($"backend: {rootEngine.BackendName}  queues={rootEngine.QueueCount}  load={rootEngine.LoadSeconds:F2} s");
+        using var sched = rootEngine.CreateBatchScheduler(maxBatch: maxBatch, prebuildBuckets: true);
+        Console.WriteLine($"mode=continuous-batch  max_batch={maxBatch}  concurrency={concurrency}  repeats={repeats}  stream={streaming}  staggered={staggered}");
+
+        var texts = staggered
+            ? new[]
+            {
+                "Hello there.",
+                "The garden will remain open until sunset, provided the weather stays clear.",
+                "In the quiet hours before dawn, mist drifted across the river valley while distant bells echoed softly over the hills.",
+                "Good morning, welcome aboard!",
+                "Every step forward makes the path a little clearer than it was yesterday.",
+                "Rain tapped gently on the glass as warm tea steamed beside an open book.",
+                "Wait a second, let me check that again.",
+                "The autumn wind swept golden leaves across the stone courtyard outside the old library.",
+            }
+            : new[]
+            {
+                "The garden will remain open until sunset, provided the weather stays clear.",
+            };
+
+        var refReq = new MingRequest { Task = "ip", Ip = "UK_Charlotte", Text = texts[0] };
+        var baseOpts = new MingOptions { Seed = seed, CfgScale = cfgScale, FlowSteps = flowSteps };
+
+        // Baseline single-stream reference for exact numerical verification
+        var refRes = rootEngine.Generate(refReq, baseOpts);
+        Console.WriteLine($"ref(single): {refRes.AudioSeconds:F2} s ({refRes.LatentSteps} steps)  total={refRes.TimingsMs.Total:F0} ms  RTF={refRes.Rtf:F3}x ({1.0 / Math.Max(refRes.Rtf, 1e-9):F2}x RT)");
+
+        // Warmup scheduler at target concurrency
+        var warmTasks = Enumerable.Range(0, concurrency).Select(_ =>
+            sched.GenerateAsync(refReq, new MingOptions { Seed = seed, CfgScale = cfgScale, FlowSteps = flowSteps, MaxDecodeSteps = 8 })).ToArray();
+        Task.WaitAll(warmTasks);
+
+        int totalReqs = concurrency * repeats;
+        var results = new MingSynthesisResult[totalReqs];
+        var ttfas = new double[totalReqs];
+
+        var sw = Stopwatch.StartNew();
+        var tasks = new Task[concurrency];
+        for (int c = 0; c < concurrency; c++)
+        {
+            int workerIdx = c;
+            tasks[c] = Task.Run(async () =>
+            {
+                if (staggered && workerIdx > 0)
+                    await Task.Delay(workerIdx * 80);
+                for (int r = 0; r < repeats; r++)
+                {
+                    int idx = workerIdx * repeats + r;
+                    var req = new MingRequest { Task = "ip", Ip = "UK_Charlotte", Text = texts[idx % texts.Length] };
+                    var opts = new MingOptions { Seed = seed, CfgScale = cfgScale, FlowSteps = flowSteps };
+                    if (streaming)
+                    {
+                        var swOne = Stopwatch.StartNew();
+                        double ttfa = -1;
+                        results[idx] = await sched.GenerateStreamingAsync(req, _ =>
+                        {
+                            if (ttfa < 0) ttfa = swOne.Elapsed.TotalMilliseconds;
+                            return true;
+                        }, opts, streamChunkLatents: 4);
+                        ttfas[idx] = ttfa;
+                    }
+                    else
+                    {
+                        results[idx] = await sched.GenerateAsync(req, opts);
+                    }
+                }
+            });
+        }
+        Task.WaitAll(tasks);
+        double wallSec = sw.Elapsed.TotalSeconds;
+        double totalAudioSec = results.Sum(r => r.AudioSeconds);
+        double aggRt = totalAudioSec / wallSec;
+
+        // Verify numerical equivalence against single-stream reference on matching request 0
+        var r0 = results[0];
+        int z = rootEngine.Config.Tts.LatentDim;
+        double latStep0 = 0, latStep1 = 0, latStep2 = 0, latDot = 0, ln1 = 0, ln2 = 0;
+        int nCmpSteps = Math.Min(refRes.LatentSteps, r0.LatentSteps);
+        for (int s = 0; s < nCmpSteps; s++)
+        {
+            for (int d = 0; d < z; d++)
+            {
+                double a = refRes.Latents[s * z + d], b = r0.Latents[s * z + d];
+                double df = Math.Abs(a - b);
+                if (s == 0) latStep0 = Math.Max(latStep0, df);
+                else if (s == 1) latStep1 = Math.Max(latStep1, df);
+                else if (s == 2) latStep2 = Math.Max(latStep2, df);
+                latDot += a * b; ln1 += a * a; ln2 += b * b;
+            }
+        }
+        double latCos = latDot / Math.Max(Math.Sqrt(ln1 * ln2), 1e-12);
+        double stopMaxDiff = 0;
+        for (int s = 0; s < nCmpSteps; s++)
+            stopMaxDiff = Math.Max(stopMaxDiff, Math.Abs(refRes.StopProbs[s] - r0.StopProbs[s]));
+
+        string ttfaInfo = streaming
+            ? $"  TTFA(min/med/max)={ttfas.Min():F0}/{ttfas.OrderBy(x => x).ElementAt(ttfas.Length / 2):F0}/{ttfas.Max():F0} ms"
+            : "";
+        var tm0 = r0.TimingsMs;
+        Console.WriteLine($"batch_bench: wall={wallSec:F2} s  total_audio={totalAudioSec:F2} s  throughput={aggRt:F2}x RT  eff_RTF={wallSec / totalAudioSec:F3}x{ttfaInfo}");
+        Console.WriteLine($"equiv(req0 vs single): steps={r0.LatentSteps}/{refRes.LatentSteps}  lat_cos={latCos:F6}  step0={latStep0:E2}  step1={latStep1:E2}  step2={latStep2:E2}  stop_max={stopMaxDiff:E2}");
+        Console.WriteLine($"r0_timings: total={tm0.Total:F0}  cond={tm0.CondEnc:F0}  pre={tm0.Prefill:F0}  flow={tm0.FlowDiT:F0}  agg={tm0.Aggregator:F0}  bb={tm0.BackboneDecode:F0}  vae={tm0.AudioVaeDec:F0} ms");
+        return 0;
+    }
+
     private const string Help = """
 MingTts.Net - Ming-3.0-tts-tiny native VulkanTorch C# CLI & OpenAI Server
 
 Usage:
-  MingTts.Net.exe [synth] --gguf <gguf> --model-dir <dir> --task <task> --text <text> [options]
-  MingTts.Net.exe serve   --gguf <gguf> --model-dir <dir> [--port 8000] [--workers 0] [--voice name=wav[,text]]...
-  MingTts.Net.exe bench   --gguf <gguf> --model-dir <dir> [--workers 2] [--repeats 1]
+  MingTts.Net.exe [synth] --gguf <gguf> --task <task> --text <text> [options]
+  MingTts.Net.exe serve   --gguf <gguf> [--port 8000] [--max-batch 8] [--mode batch|streams] [--voice name=wav[,text]]...
+  MingTts.Net.exe bench   --gguf <gguf> [--max-batch 8] [--concurrency 4] [--mode batch|streams] [--stream] [--staggered]
 
 Tasks:
   seed | zero_shot | multilingual | paralinguistic   (--prompt-wav + --prompt-text)
@@ -235,13 +358,17 @@ Tasks:
 
 Options:
   --gguf <path>         Ming-3.0-tts-tiny GGUF (default: model/ming-tiny/ming-3.0-tts-tiny-q8_0.gguf)
-  --model-dir <dir>     HF directory with config.json, tokenizer.json, campplus.onnx
+  --model-dir <dir>     HF directory with config.json, tokenizer.json, campplus.onnx (legacy GGUF fallback)
   --seed <n>            RNG seed (default 1234)
   --cfg-scale <f>       Flow CFG scale (default 2.0)
   --flow-steps <n>      EPSS ODE steps (default 10)
   --out <wav>           Output 44.1 kHz PCM16 WAV path
   --port <n>            serve: HTTP listen port (default 8000)
-  --workers <n>         serve/bench: concurrent GPU stream workers (0 = auto min(4, queues))
+  --max-batch <n>       serve/bench: continuous batching max slots (default 8)
+  --workers <n>         serve/bench: concurrent clients or legacy stream workers
+  --mode batch|streams  serve/bench: continuous batching (default) or legacy multi-stream pool
+  --stream              synth/bench: enable streaming AudioVAE output
+  --staggered           bench: staggered mixed-length prompts to test dynamic slot join/leave
   --voice <spec>        serve: name=<wav>[,<transcript>] (repeatable)
 """;
 }

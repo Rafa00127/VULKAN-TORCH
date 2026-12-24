@@ -69,7 +69,7 @@ public sealed class MingTtsEngine : IDisposable
 {
     public const int DefaultSampleRate = 44100;
 
-    private sealed class SharedAssets
+    internal sealed class SharedAssets
     {
         public required Runtime RootRuntime;
         public required MingConfig Config;
@@ -235,6 +235,14 @@ public sealed class MingTtsEngine : IDisposable
         var stream = _shared.RootRuntime.CreateStream(queueIndex);
         return new MingTtsEngine(_shared, stream, MaxCtx);
     }
+
+    /// <summary>
+    /// Create a continuous-batching scheduler sharing 100% of this engine's GPU weights,
+    /// running lockstep batched Backbone + Flow-DiT + Aggregator (<c>B = 1..maxBatch</c>) on one
+    /// Vulkan stream while overlapping streaming AudioVAE + conditioning on a second Vulkan stream.
+    /// </summary>
+    public MingBatchScheduler CreateBatchScheduler(int maxBatch = 8, bool prebuildBuckets = false)
+        => new(_shared, MaxCtx, maxBatch, prebuildBuckets);
 
     private AudioVaeEncoderRunner EnsureEncoder()
     {

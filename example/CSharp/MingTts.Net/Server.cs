@@ -33,7 +33,8 @@ internal static class Server
     }
 
     public static int Run(string gguf, string? modelDir, string? defaultWav, string? defaultRefText,
-                          IEnumerable<string> voiceSpecs, int port, int workers = 0, int maxCtx = 1024)
+                          IEnumerable<string> voiceSpecs, int port, int workers = 0, int maxCtx = 1024,
+                          int maxBatch = 8, bool useContinuousBatch = true)
     {
         var voices = new Dictionary<string, VoiceEntry>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(defaultWav))
@@ -58,9 +59,6 @@ internal static class Server
 
         using var root = new MingTtsEngine(gguf, modelDir, maxCtx: maxCtx, loadEncoder: voices.Count > 0);
         int qCount = Math.Max(1, root.QueueCount);
-        int nWorkers = workers > 0 ? workers : Math.Min(4, qCount);
-        Console.WriteLine($"backend: {root.BackendName}  (queues={qCount}, workers={nWorkers}, load={root.LoadSeconds:F2} s)");
-
         foreach (var (name, v) in voices)
         {
             var swv = Stopwatch.StartNew();
@@ -68,16 +66,29 @@ internal static class Server
             Console.WriteLine($"voice '{name}': prompt_latents={v.Encoded.PromptLatentSteps} ({swv.Elapsed.TotalMilliseconds:F0} ms)  {v.Wav}");
         }
 
-        var forks = new List<MingTtsEngine>(Math.Max(0, nWorkers - 1));
-        using var pool = new BlockingCollection<MingTtsEngine>(nWorkers);
-        pool.Add(root);
-        for (int i = 1; i < nWorkers; i++)
+        MingBatchScheduler? scheduler = null;
+        BlockingCollection<MingTtsEngine>? pool = null;
+        var forks = new List<MingTtsEngine>();
+
+        if (useContinuousBatch && maxBatch > 1)
         {
-            var f = root.Fork();
-            forks.Add(f);
-            pool.Add(f);
+            scheduler = root.CreateBatchScheduler(maxBatch: maxBatch);
+            Console.WriteLine($"backend: {root.BackendName}  (mode=continuous-batch, max_batch={maxBatch}, main_q={scheduler.MainQueueIndex}, aux_q={scheduler.AuxQueueIndex}, load={root.LoadSeconds:F2} s)");
         }
-        Console.WriteLine($"worker queues: [{string.Join(", ", new[] { root.QueueIndex }.Concat(forks.Select(f => f.QueueIndex)))}]");
+        else
+        {
+            int nWorkers = workers > 0 ? workers : Math.Min(4, qCount);
+            Console.WriteLine($"backend: {root.BackendName}  (mode=streams, queues={qCount}, workers={nWorkers}, load={root.LoadSeconds:F2} s)");
+            pool = new BlockingCollection<MingTtsEngine>(nWorkers);
+            pool.Add(root);
+            for (int i = 1; i < nWorkers; i++)
+            {
+                var f = root.Fork();
+                forks.Add(f);
+                pool.Add(f);
+            }
+            Console.WriteLine($"worker queues: [{string.Join(", ", new[] { root.QueueIndex }.Concat(forks.Select(f => f.QueueIndex)))}]");
+        }
 
         var listener = new HttpListener();
         string prefix = $"http://127.0.0.1:{port}/";
@@ -86,6 +97,8 @@ internal static class Server
         catch (HttpListenerException e)
         {
             Console.Error.WriteLine($"serve: cannot listen on {prefix}: {e.Message}");
+            scheduler?.Dispose();
+            pool?.Dispose();
             foreach (var f in forks) f.Dispose();
             return 1;
         }
@@ -99,9 +112,9 @@ internal static class Server
                 try { ctx = listener.GetContext(); }
                 catch (HttpListenerException) { break; }
 
-                _ = Task.Run(() =>
+                _ = Task.Run(async () =>
                 {
-                    try { Handle(pool, voices, root.SampleRate, ctx); }
+                    try { await HandleAsync(scheduler, pool, voices, root.SampleRate, ctx); }
                     catch (Exception e)
                     {
                         Console.Error.WriteLine($"serve: request failed: {e.Message}");
@@ -112,13 +125,15 @@ internal static class Server
         }
         finally
         {
+            scheduler?.Dispose();
+            pool?.Dispose();
             foreach (var f in forks) f.Dispose();
         }
         return 0;
     }
 
-    private static void Handle(BlockingCollection<MingTtsEngine> pool, Dictionary<string, VoiceEntry> voices,
-                               int sampleRate, HttpListenerContext ctx)
+    private static async Task HandleAsync(MingBatchScheduler? scheduler, BlockingCollection<MingTtsEngine>? pool,
+                                          Dictionary<string, VoiceEntry> voices, int sampleRate, HttpListenerContext ctx)
     {
         var req = ctx.Request;
         var res = ctx.Response;
@@ -136,7 +151,7 @@ internal static class Server
 
         string? input, voiceName, format, task, style, ip, dialect, emotion, instruction, targetLang;
         int seed = 1234, flowSteps = 10;
-        float cfgScale = 2.0f;
+        float cfgScale = 2.0f, temperature = 0.0f, sigma = 0.25f;
         try
         {
             using var doc = JsonDocument.Parse(body);
@@ -154,6 +169,8 @@ internal static class Server
             if (TryInt(root, "seed", out int sv)) seed = sv;
             if (TryInt(root, "flow_steps", out int fs)) flowSteps = fs;
             if (TryFloat(root, "cfg_scale", out float cs)) cfgScale = cs;
+            if (TryFloat(root, "temperature", out float tp)) temperature = tp;
+            if (TryFloat(root, "sigma", out float sg)) sigma = sg;
         }
         catch (JsonException e)
         {
@@ -215,7 +232,7 @@ internal static class Server
             Instruction = instruction,
             TargetLanguage = targetLang,
         };
-        var opts = new MingOptions { Seed = seed, CfgScale = cfgScale, FlowSteps = flowSteps };
+        var opts = new MingOptions { Seed = seed, CfgScale = cfgScale, FlowSteps = flowSteps, Temperature = temperature, Sigma = sigma };
 
         if (format == "pcm")
         {
@@ -228,58 +245,64 @@ internal static class Server
             double firstMs = -1;
             bool clientGone = false;
             var pcmBuf = Array.Empty<byte>();
-            MingSynthesisResult result;
-            int qIdx;
-            var worker = pool.Take();
-            try
+            bool OnChunk(ReadOnlyMemory<float> chunk)
             {
-                qIdx = worker.QueueIndex;
-                result = worker.GenerateStreaming(mingReq, chunk =>
+                if (firstMs < 0) firstMs = swReq.Elapsed.TotalMilliseconds;
+                var span = chunk.Span;
+                int nBytes = span.Length * 2;
+                if (pcmBuf.Length < nBytes) pcmBuf = new byte[nBytes];
+                for (int i = 0; i < span.Length; i++)
                 {
-                    if (firstMs < 0) firstMs = swReq.Elapsed.TotalMilliseconds;
-                    var span = chunk.Span;
-                    int nBytes = span.Length * 2;
-                    if (pcmBuf.Length < nBytes) pcmBuf = new byte[nBytes];
-                    for (int i = 0; i < span.Length; i++)
-                    {
-                        short v = (short)Math.Round(Math.Clamp(span[i], -1f, 1f) * 32767f);
-                        BinaryPrimitives.WriteInt16LittleEndian(pcmBuf.AsSpan(2 * i), v);
-                    }
-                    try { outStream.Write(pcmBuf, 0, nBytes); return true; }
-                    catch { clientGone = true; return false; }
-                }, opts, cachedVoice, streamChunkLatents: 4);
+                    short v = (short)Math.Round(Math.Clamp(span[i], -1f, 1f) * 32767f);
+                    BinaryPrimitives.WriteInt16LittleEndian(pcmBuf.AsSpan(2 * i), v);
+                }
+                try { outStream.Write(pcmBuf, 0, nBytes); return true; }
+                catch { clientGone = true; return false; }
             }
-            catch (ArgumentException e)
+
+            MingSynthesisResult result;
+            string tag;
+            if (scheduler != null)
             {
-                if (firstMs < 0) Bad(res, e.Message);
-                return;
+                tag = $"cb{scheduler.MaxBatch}";
+                try { result = await scheduler.GenerateStreamingAsync(mingReq, OnChunk, opts, cachedVoice, streamChunkLatents: 4); }
+                catch (ArgumentException e) { if (firstMs < 0) Bad(res, e.Message); return; }
             }
-            finally
+            else
             {
-                pool.Add(worker);
+                var worker = pool!.Take();
+                try
+                {
+                    tag = $"q{worker.QueueIndex}";
+                    result = worker.GenerateStreaming(mingReq, OnChunk, opts, cachedVoice, streamChunkLatents: 4);
+                }
+                catch (ArgumentException e) { if (firstMs < 0) Bad(res, e.Message); return; }
+                finally { pool.Add(worker); }
             }
             try { res.Close(); } catch { }
-            Console.WriteLine($"serve[q{qIdx}]: task={task} stream '{Trim(input)}' -> {result.AudioSeconds:F2} s, first={firstMs:F0} ms, total={result.TimingsMs.Total:F0} ms, RTF={result.Rtf:F3}x"
+            Console.WriteLine($"serve[{tag}]: task={task} stream '{Trim(input)}' -> {result.AudioSeconds:F2} s, first={firstMs:F0} ms, total={result.TimingsMs.Total:F0} ms, RTF={result.Rtf:F3}x"
                               + (clientGone ? " (client gone)" : ""));
             return;
         }
 
         MingSynthesisResult wavResult;
-        int wqIdx;
-        var wWorker = pool.Take();
-        try
+        string wTag;
+        if (scheduler != null)
         {
-            wqIdx = wWorker.QueueIndex;
-            wavResult = wWorker.Generate(mingReq, opts, cachedVoice);
+            wTag = $"cb{scheduler.MaxBatch}";
+            try { wavResult = await scheduler.GenerateAsync(mingReq, opts, cachedVoice); }
+            catch (ArgumentException e) { Bad(res, e.Message); return; }
         }
-        catch (ArgumentException e)
+        else
         {
-            Bad(res, e.Message);
-            return;
-        }
-        finally
-        {
-            pool.Add(wWorker);
+            var wWorker = pool!.Take();
+            try
+            {
+                wTag = $"q{wWorker.QueueIndex}";
+                wavResult = wWorker.Generate(mingReq, opts, cachedVoice);
+            }
+            catch (ArgumentException e) { Bad(res, e.Message); return; }
+            finally { pool.Add(wWorker); }
         }
 
         var pcm = FloatToPcm16(wavResult.Waveform);
@@ -290,7 +313,7 @@ internal static class Server
         res.OutputStream.Write(hdr);
         res.OutputStream.Write(pcm);
         res.Close();
-        Console.WriteLine($"serve[q{wqIdx}]: task={task} '{Trim(input)}' -> {wavResult.AudioSeconds:F2} s, {wavResult.TimingsMs.Total:F0} ms, RTF={wavResult.Rtf:F3}x");
+        Console.WriteLine($"serve[{wTag}]: task={task} '{Trim(input)}' -> {wavResult.AudioSeconds:F2} s, {wavResult.TimingsMs.Total:F0} ms, RTF={wavResult.Rtf:F3}x");
     }
 
     private static byte[] FloatToPcm16(float[] wav)

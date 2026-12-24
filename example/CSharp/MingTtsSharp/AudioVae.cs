@@ -187,6 +187,19 @@ public sealed class AudioVaeStreamSession : IDisposable
     private readonly Tensor _fc1Out;
     private readonly float[] _fc1Buf;
 
+    // Single reusable static Qwen2 chunk graph (fixed t=16, lk=_maxUp) -> ZERO per-chunk
+    // Memory/Graph allocations and ZERO Vulkan buffer_gen invalidations of main batch graphs!
+    private const int ChunkFixedT = 16;
+    private readonly Graph _gChunk;
+    private readonly Tensor _chunkXIn;
+    private readonly Tensor _chunkPosIn;
+    private readonly Tensor _chunkMaskIn;
+    private readonly Tensor _chunkOut;
+    private readonly float[] _chunkXBuf;
+    private readonly int[] _chunkPosBuf;
+    private readonly float[] _chunkMaskBuf;
+    private readonly float[] _chunkOutBuf;
+
     // Accumulated h1 frames [nLat, 896] and ISTFT overlap-add buffers
     private readonly List<float[]> _h1Frames = new();
     private double[] _yBuf;
@@ -214,7 +227,8 @@ public sealed class AudioVaeStreamSession : IDisposable
         _nFft = _hop * 4;
         _pad = (_nFft - _hop) / 2;
         int ps = cfg.PatchSize > 0 ? cfg.PatchSize : 1;
-        _maxUp = maxLatents * ps + 16;
+        // Reserve last slot (_maxUp - 1) as scratch position for padded rows in _gChunk
+        _maxUp = maxLatents * ps + 17;
 
         _winD = new double[_nFft];
         _winSq = new double[_nFft];
@@ -235,6 +249,14 @@ public sealed class AudioVaeStreamSession : IDisposable
         _gFc1.SetMatmulF32Acc(true);
         _gFc1.AllocStatic();
         _fc1Buf = new float[_hidden];
+
+        int feat = _nFft + 2;
+        _chunkXBuf = new float[ChunkFixedT * _hidden];
+        _chunkPosBuf = new int[ChunkFixedT];
+        _chunkMaskBuf = new float[ChunkFixedT * _maxUp];
+        _chunkOutBuf = new float[ChunkFixedT * feat];
+        (_gChunk, _chunkXIn, _chunkPosIn, _chunkMaskIn, _chunkOut) = BuildStaticChunkGraph();
+        _gChunk.AllocStatic();
 
         int initSamples = _maxUp * _hop + _nFft;
         _yBuf = new double[initSamples];
@@ -374,7 +396,7 @@ public sealed class AudioVaeStreamSession : IDisposable
         return pcm;
     }
 
-    private float[] RunQwen2Chunk(float[] hUp, int nPast, int tNew)
+    private (Graph g, Tensor xIn, Tensor posIn, Tensor maskIn, Tensor spOut) BuildStaticChunkGraph()
     {
         var bb = _cfg.DecBackbone;
         int nH = bb.NumAttentionHeads;
@@ -383,42 +405,15 @@ public sealed class AudioVaeStreamSession : IDisposable
         float eps = bb.RmsNormEps;
         float theta = bb.RopeTheta;
         float scale = 1f / MathF.Sqrt(hd);
-        int sw = bb.SlidingWindow;
 
-        int winStart = Math.Max(0, nPast - (sw - 1));
-        int lk = (nPast + tNew) - winStart;
-
-        // Build sliding-window causal mask [tNew, lk] in F16
-        var maskBits = new ushort[tNew * lk];
-        for (int r = 0; r < tNew; r++)
-        {
-            int absQ = nPast + r;
-            int rowOff = r * lk;
-            for (int c = 0; c < lk; c++)
-            {
-                int absK = winStart + c;
-                bool ok = absK <= absQ && (absQ - absK) < sw;
-                maskBits[rowOff + c] = ok ? (ushort)0x0000 : (ushort)0xFC00;
-            }
-        }
-        var maskRaw = new byte[maskBits.Length * 2];
-        Buffer.BlockCopy(maskBits, 0, maskRaw, 0, maskRaw.Length);
-
-        var posArr = new int[tNew];
-        for (int i = 0; i < tNew; i++) posArr[i] = nPast + i;
-
-        ulong nb1 = _kv.Nb1;
-        ulong nb2 = _kv.Nb2;
-        ulong winByteOff = (ulong)winStart * nb1;
-
-        using var maskMem = new Memory(_gpu, (ulong)maskRaw.Length);
-        var maskT = maskMem.Tensor(new long[] { tNew, lk }, Ops.F16, maskRaw);
-
-        using var g = new Graph(_exec, _gpu, 16384);
+        var g = new Graph(_exec, _gpu, 16384);
         g.Enter();
-        var x = g.Input(new long[] { tNew, _hidden }, hUp);
-        var pos = g.InputI32(new long[] { tNew }, posArr);
+        var xIn = g.Input(new long[] { ChunkFixedT, _hidden }, new float[ChunkFixedT * _hidden]);
+        var posIn = g.InputI32(new long[] { ChunkFixedT }, new int[ChunkFixedT]);
+        var maskIn = g.Input(new long[] { ChunkFixedT, _maxUp }, new float[ChunkFixedT * _maxUp]);
+        var maskF16 = Ops.Cast(maskIn, Ops.F16);
 
+        var x = xIn;
         for (int i = 0; i < bb.NumHiddenLayers; i++)
         {
             string lp = $"audio.decoder.decoder.layers.{i}";
@@ -428,23 +423,20 @@ public sealed class AudioVaeStreamSession : IDisposable
             var k = Ops.Add(Ops.Linear(h, _w[$"{lp}.self_attn.k_proj.weight"]), _w[$"{lp}.self_attn.k_proj.bias"]);
             var v = Ops.Add(Ops.Linear(h, _w[$"{lp}.self_attn.v_proj.weight"]), _w[$"{lp}.self_attn.v_proj.bias"]);
 
-            q = Ops.Rope(Ops.Reshape(q, new long[] { 1, tNew, nH, hd }), pos, hd, mode: 2, nCtxOrig: 0, freqBase: theta);
-            k = Ops.Rope(Ops.Reshape(k, new long[] { 1, tNew, nKv, hd }), pos, hd, mode: 2, nCtxOrig: 0, freqBase: theta);
-            v = Ops.Reshape(v, new long[] { 1, tNew, nKv, hd });
+            q = Ops.Rope(Ops.Reshape(q, new long[] { 1, ChunkFixedT, nH, hd }), posIn, hd, mode: 2, nCtxOrig: 0, freqBase: theta);
+            k = Ops.Rope(Ops.Reshape(k, new long[] { 1, ChunkFixedT, nKv, hd }), posIn, hd, mode: 2, nCtxOrig: 0, freqBase: theta);
+            v = Ops.Reshape(v, new long[] { 1, ChunkFixedT, nKv, hd });
 
             var qf = Ops.Contiguous(Ops.PermutePt(q, 0, 2, 1, 3));
             var kf = Ops.Contiguous(Ops.PermutePt(k, 0, 2, 1, 3));
             var vf = Ops.Contiguous(Ops.PermutePt(v, 0, 2, 1, 3));
 
             var (kw, vw) = _kv.WriteView(i);
-            var kWritten = Ops.SetRows(kw, kf, pos);
-            var vWritten = Ops.SetRows(vw, vf, pos);
+            var kWritten = Ops.SetRows(kw, kf, posIn);
+            var vWritten = Ops.SetRows(vw, vf, posIn);
 
-            var kRead = Ops.Contiguous(Ops.View3d(kWritten, hd, lk, nKv, nb1, nb2, winByteOff));
-            var vRead = Ops.Contiguous(Ops.View3d(vWritten, hd, lk, nKv, nb1, nb2, winByteOff));
-
-            var attn = Ops.FlashAttn(qf, kRead, vRead, maskT, scale);
-            attn = Ops.Reshape(Ops.Contiguous(attn), new long[] { tNew, _hidden });
+            var attn = Ops.FlashAttn(qf, kWritten, vWritten, maskF16, scale);
+            attn = Ops.Reshape(Ops.Contiguous(attn), new long[] { ChunkFixedT, _hidden });
             attn = Ops.Linear(attn, _w[$"{lp}.self_attn.o_proj.weight"]);
             x = Ops.Add(x, attn);
 
@@ -460,13 +452,61 @@ public sealed class AudioVaeStreamSession : IDisposable
         sp.MarkOutput();
         g.Exit();
         g.SetMatmulF32Acc(true);
-        g.AllocStatic();
-        g.ComputeStatic();
-        return sp.ToFloats(g);
+        return (g, xIn, posIn, maskIn, sp);
+    }
+
+    private float[] RunQwen2Chunk(float[] hUp, int nPast, int tNew)
+    {
+        int feat = _nFft + 2;
+        int sw = _cfg.DecBackbone.SlidingWindow;
+        int scratchPos = _maxUp - 1;
+        var result = new float[tNew * feat];
+
+        int done = 0;
+        while (done < tNew)
+        {
+            int curT = Math.Min(ChunkFixedT, tNew - done);
+            int curPast = nPast + done;
+            if (curPast + curT > scratchPos)
+                throw new InvalidOperationException($"AudioVaeStreamSession exceeded capacity ({scratchPos})");
+
+            Array.Clear(_chunkXBuf, 0, _chunkXBuf.Length);
+            Array.Copy(hUp, done * _hidden, _chunkXBuf, 0, curT * _hidden);
+
+            Array.Fill(_chunkMaskBuf, float.NegativeInfinity);
+            for (int r = 0; r < ChunkFixedT; r++)
+            {
+                int rowOff = r * _maxUp;
+                if (r < curT)
+                {
+                    int absQ = curPast + r;
+                    _chunkPosBuf[r] = absQ;
+                    int kStart = Math.Max(0, absQ - sw + 1);
+                    for (int k = kStart; k <= absQ; k++)
+                        _chunkMaskBuf[rowOff + k] = 0f;
+                }
+                else
+                {
+                    _chunkPosBuf[r] = scratchPos;
+                    _chunkMaskBuf[rowOff] = 0f;
+                }
+            }
+
+            _gChunk.UploadInput(_chunkXIn, _chunkXBuf);
+            _gChunk.SetInput(_chunkPosIn, _chunkPosBuf);
+            _gChunk.UploadInput(_chunkMaskIn, _chunkMaskBuf);
+            _gChunk.ComputeStatic();
+            _chunkOut.ReadInto(_gChunk, _chunkOutBuf);
+
+            Array.Copy(_chunkOutBuf, 0, result, done * feat, curT * feat);
+            done += curT;
+        }
+        return result;
     }
 
     public void Dispose()
     {
+        _gChunk.Dispose();
         _gFc1.Dispose();
         _kv.Dispose();
     }
