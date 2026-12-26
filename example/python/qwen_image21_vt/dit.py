@@ -9,10 +9,17 @@ Matches ComfyUI comfy/ldm/qwen_image21/model.py:
 """
 
 import gc
+import json
 import math
+import struct
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import vulkantorch as vt
+
+
+def _bf16_bytes_to_f32(raw: bytes, shape: List[int]) -> np.ndarray:
+    u16 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32)
+    return (u16 << 16).view(np.float32).reshape(shape)
 
 
 def timestep_embedding_np(t_values: np.ndarray, dim: int = 256,
@@ -158,16 +165,22 @@ class QwenImage21DiT:
     OUT_CHANNELS = 64
     EPS = 1e-6
 
-    def __init__(self, gguf_path: str, rt: vt.Runtime, f32acc: bool = True,
+    def __init__(self, model_path: str, rt: vt.Runtime, f32acc: bool = True,
                  fa_f16acc: bool = False):
         self.rt = rt
         self.dev = rt.gpu()
         self.f32acc = f32acc
         self.fa_f16acc = fa_f16acc
-        self.gf = vt.GgufFile(gguf_path, self.dev, 1 << 30)
+        self.gf = None
         self.w: Dict[str, vt.Tensor] = {}
+        self.w_scales: Dict[str, vt.Tensor] = {}
+        self.w_rot: Dict[str, int] = {}
         self._extra_mems: List[vt.Memory] = []
-        self._load_weights()
+        if model_path.lower().endswith(".safetensors"):
+            self._load_safetensors(model_path)
+        else:
+            self.gf = vt.GgufFile(model_path, self.dev, 1 << 30)
+            self._load_weights()
 
         # Cached static target-step graph for the active sampling session
         self._step_graph: Optional[vt.Graph] = None
@@ -175,6 +188,101 @@ class QwenImage21DiT:
         self._step_inputs = None
         self._step_out = None
         self._prefix_cache: Optional[PrefixKVCache] = None
+
+    def _load_safetensors(self, sf_path: str):
+        """Load INT8 ConvRot (or BF16) Qwen-Image 2.1 DiT directly from .safetensors into chunked GPU arenas."""
+        with open(sf_path, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen))
+            data_off = 8 + hlen
+            hdr.pop("__metadata__", None)
+
+            # Parse comfy_quant metadata (e.g. {"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})
+            quant_meta: Dict[str, dict] = {}
+            for k, info in hdr.items():
+                if k.endswith(".comfy_quant"):
+                    lo, hi = info["data_offsets"]
+                    f.seek(data_off + lo)
+                    prefix = k[:-len(".comfy_quant")]
+                    try:
+                        quant_meta[prefix] = json.loads(f.read(hi - lo).decode("utf-8"))
+                    except Exception:
+                        quant_meta[prefix] = {}
+
+            # Plan tensor items in file order for sequential reads, grouped into <= 1 GiB GPU arenas
+            items = []
+            for k, info in sorted(hdr.items(), key=lambda kv: kv[1]["data_offsets"][0]):
+                if k.endswith(".comfy_quant"):
+                    continue
+                dt = info["dtype"]
+                shape = list(info["shape"])
+                lo, hi = info["data_offsets"]
+                if dt == "I8":
+                    dst_dt = vt.I8
+                    dst_shape = shape
+                    nbytes = hi - lo
+                elif dt == "F32":
+                    dst_dt = vt.F32
+                    dst_shape = [int(np.prod(shape))] if k.endswith(".weight_scale") else shape
+                    nbytes = hi - lo
+                elif dt == "BF16":
+                    if len(shape) == 1:
+                        dst_dt = vt.F32
+                        dst_shape = shape
+                        nbytes = int(np.prod(shape)) * 4
+                    else:
+                        dst_dt = vt.F16
+                        dst_shape = shape
+                        nbytes = int(np.prod(shape)) * 2
+                else:
+                    raise ValueError(f"Unsupported safetensors dtype {dt} for {k}")
+                items.append((k, dt, shape, lo, hi, dst_dt, dst_shape, nbytes))
+
+            chunk_cap = 1 << 30
+            chunks = []
+            cur, cur_bytes = [], 0
+            for it in items:
+                aligned = (it[7] + 255) & ~255
+                if cur and cur_bytes + aligned > chunk_cap:
+                    chunks.append((cur, cur_bytes))
+                    cur, cur_bytes = [], 0
+                cur.append(it)
+                cur_bytes += aligned
+            if cur:
+                chunks.append((cur, cur_bytes))
+
+            for chunk_items, chunk_bytes in chunks:
+                mem = vt.Memory(self.dev, chunk_bytes + 4096)
+                self._extra_mems.append(mem)
+                for k, dt, shape, lo, hi, dst_dt, dst_shape, _ in chunk_items:
+                    f.seek(data_off + lo)
+                    raw = f.read(hi - lo)
+                    if dt == "I8":
+                        t = mem.tensor(dst_shape, vt.I8, raw)
+                        self.w[k] = t
+                        prefix = k[:-len(".weight")] if k.endswith(".weight") else k
+                        qm = quant_meta.get(prefix, {})
+                        self.w_rot[k] = int(qm.get("convrot_groupsize", 256)) if qm.get("convrot", False) else 0
+                    elif dt == "F32":
+                        t = mem.tensor(dst_shape, vt.F32, raw)
+                        if k.endswith(".weight_scale"):
+                            w_key = k[:-len(".weight_scale")] + ".weight"
+                            self.w_scales[w_key] = t
+                        else:
+                            self.w[k] = t
+                    elif dt == "BF16":
+                        arr = _bf16_bytes_to_f32(raw, shape)
+                        if len(shape) == 1:
+                            if k == "txt_in.text_norm.weight":
+                                arr = arr + 1.0
+                            self.w[k] = mem.tensor(dst_shape, vt.F32, np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+                        else:
+                            self.w[k] = mem.tensor(dst_shape, vt.F16, np.ascontiguousarray(arr, dtype=np.float16).tobytes())
+
+    def _linear(self, x: vt.Tensor, weight_key: str) -> vt.Tensor:
+        if weight_key in self.w_scales:
+            return vt.int8_linear(x, self.w[weight_key], self.w_scales[weight_key], None, self.w_rot[weight_key], False)
+        return vt.linear(x, self.w[weight_key])
 
     def _load_weights(self):
         for name in self.gf.names():
@@ -272,9 +380,19 @@ class QwenImage21DiT:
         d_row_bytes = self.HEAD_DIM * 2  # F16 stride along seq dim
 
         def qkv_proj(xn: vt.Tensor, bp: str, seq_len: int):
-            q = vt.linear(xn, self.w[f"{bp}.attn.to_q.weight"]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
-            k = vt.linear(xn, self.w[f"{bp}.attn.to_k.weight"]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
-            v = vt.linear(xn, self.w[f"{bp}.attn.to_v.weight"]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+            qk = f"{bp}.attn.to_q.weight"
+            kk = f"{bp}.attn.to_k.weight"
+            vk = f"{bp}.attn.to_v.weight"
+            if qk in self.w_scales:
+                # Share one ConvRot dynamic row-quantization pass across Q, K, V!
+                xn_q = vt.quantize_row_i8(xn, self.w_rot[qk])
+                q = vt.int8_gemm(xn_q, self.w[qk], self.w_scales[qk], None, None, False).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+                k = vt.int8_gemm(xn_q, self.w[kk], self.w_scales[kk], None, None, False).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+                v = vt.int8_gemm(xn_q, self.w[vk], self.w_scales[vk], None, None, False).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+                return q, k, v
+            q = vt.linear(xn, self.w[qk]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+            k = vt.linear(xn, self.w[kk]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+            v = vt.linear(xn, self.w[vk]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
             return q, k, v
 
         # 1. Run one-shot Prefix Pass (with t = 0 modulation) to populate F16 Prefix KV Cache!
@@ -322,13 +440,13 @@ class QwenImage21DiT:
                         # For flash_attn in prefix pass, read contiguous v_f16 (when zero_copy, v_pre_dst is strided)
                         v_f16 = vt.cast(vt.contiguous(v_perm), vt.F16) if zero_copy else cv
                         attn = vt.flash_attn(q, k_f16, v_f16, mask_pre, scale).reshape(prefix_len, self.INNER_DIM)
-                        attn_out = vt.linear(attn, self.w[f"{bp}.attn.to_out.0.weight"])
+                        attn_out = self._linear(attn, f"{bp}.attn.to_out.0.weight")
                         h_pre = vt.gated_residual(h_pre, attn_out, g1, g1, 0)
 
                         xn2 = vt.adaln_mod(h_pre, s2, s2, 0, self.EPS)
-                        mlp = vt.linear(
-                            vt.swiglu(vt.linear(xn2, self.w[f"{bp}.img_mlp.gate_up.weight"])),
-                            self.w[f"{bp}.img_mlp.out.weight"],
+                        mlp = self._linear(
+                            vt.swiglu(self._linear(xn2, f"{bp}.img_mlp.gate_up.weight")),
+                            f"{bp}.img_mlp.out.weight",
                         )
                         h_pre = vt.gated_residual(h_pre, mlp, g2, g2, 0)
 
@@ -375,13 +493,13 @@ class QwenImage21DiT:
                     v_all = v_f16
 
             attn = vt.flash_attn(q, k_all, v_all, None, scale).reshape(target_len, self.INNER_DIM)
-            attn_out = vt.linear(attn, self.w[f"{bp}.attn.to_out.0.weight"])
+            attn_out = self._linear(attn, f"{bp}.attn.to_out.0.weight")
             h = vt.gated_residual(h, attn_out, g1, g1, 0)
 
             xn2 = vt.adaln_mod(h, s2, s2, 0, self.EPS)
-            mlp = vt.linear(
-                vt.swiglu(vt.linear(xn2, self.w[f"{bp}.img_mlp.gate_up.weight"])),
-                self.w[f"{bp}.img_mlp.out.weight"],
+            mlp = self._linear(
+                vt.swiglu(self._linear(xn2, f"{bp}.img_mlp.gate_up.weight")),
+                f"{bp}.img_mlp.out.weight",
             )
             return vt.gated_residual(h, mlp, g2, g2, 0)
 

@@ -69,9 +69,15 @@ def resize_ref_image(pil_img: Image.Image, resolution: int = 1024) -> Tuple[np.n
     return img_vae, img_vl, width, height
 
 
-def resolve_default_paths(models_dir: str) -> Tuple[str, str, str, str]:
-    """Locate default Qwen-Image 2.1 model files inside a models directory."""
-    dit = os.path.join(models_dir, "diffusion_models", "qwen_image_2.1-Q8_0.gguf")
+def resolve_default_paths(models_dir: str, prefer_int8: bool = True) -> Tuple[str, str, str, str]:
+    """Locate default Qwen-Image 2.1 model files inside a models directory.
+
+    Prefers `qwen_image_2.1_int8_convrot.safetensors` (native SINT8 CoopMat1, ~1.25s/step)
+    when present and `prefer_int8=True`, falling back to `qwen_image_2.1-Q8_0.gguf`.
+    """
+    dit_i8 = os.path.join(models_dir, "diffusion_models", "qwen_image_2.1_int8_convrot.safetensors")
+    dit_q8 = os.path.join(models_dir, "diffusion_models", "qwen_image_2.1-Q8_0.gguf")
+    dit = dit_i8 if (prefer_int8 and os.path.isfile(dit_i8)) else dit_q8
     llm = os.path.join(models_dir, "text_encoders", "Qwen3VL-8B-Instruct-Q4_K_M.gguf")
     mmproj = os.path.join(models_dir, "text_encoders", "mmproj-Qwen3VL-8B-Instruct-F16.gguf")
     vae = os.path.join(models_dir, "vae", "qwen_image_2.1_vae_bf16.safetensors")
