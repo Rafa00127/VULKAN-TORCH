@@ -42,7 +42,7 @@ def main(argv=None):
     p.add_argument("--cfg", type=float, default=1.0, help="CFG scale (default 1.0)")
     p.add_argument("--shift", type=float, default=0.69, help="Flux time shift mu (default 0.69)")
     p.add_argument("--seed", type=int, default=42, help="Random seed")
-    p.add_argument("--fa-f16acc", action="store_true", help="Use FP16 accumulation in DiT FlashAttention (~5% faster)")
+    p.add_argument("--fa-f16acc", action="store_true", help="Use FP16 accumulation in DiT FlashAttention (~5%% faster)")
     p.add_argument("--keep-te", action="store_true", help="Keep Qwen3-VL resident in VRAM alongside DiT")
     p.add_argument("--cache", choices=["none", "taylor", "fbcache", "fbtaylor"], default="none",
                    help="Step caching acceleration: none (exact), taylor (TaylorSeer), fbcache (First-Block Cache), fbtaylor (FBCache + Taylor residual forecast)")
