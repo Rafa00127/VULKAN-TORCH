@@ -1,17 +1,21 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
 // adaln_mod: fused LayerNorm(x, eps) * (1.0 + scale), with dual prefix/target modulation:
 //   rows [0 .. prefix_len-1] use scale_prefix, rows [prefix_len .. nrows-1] use scale_target.
-//
-// Binding 0: x            (F32, nrows * D contiguous)
-// Binding 1: scale_prefix (F32, D contiguous)
-// Binding 2: scale_target (F32, D contiguous)
-// Binding 3: dst          (F32, nrows * D contiguous)
+// Fast vec4 + register-cached (for dim <= 4096) + subgroupAdd path: single global read of X!
 
-layout (binding = 0) readonly  buffer X  { float data_x[];  };
-layout (binding = 1) readonly  buffer SP { float data_sp[]; };
-layout (binding = 2) readonly  buffer ST { float data_st[]; };
-layout (binding = 3) writeonly buffer D  { float data_d[];  };
+layout (binding = 0) readonly  buffer X   { float data_x[];  };
+layout (binding = 0) readonly  buffer XV4 { vec4  data_x4[]; };
+layout (binding = 1) readonly  buffer SP  { float data_sp[]; };
+layout (binding = 1) readonly  buffer SP4 { vec4  data_sp4[]; };
+layout (binding = 2) readonly  buffer ST  { float data_st[]; };
+layout (binding = 2) readonly  buffer ST4 { vec4  data_st4[]; };
+layout (binding = 3) writeonly buffer D   { float data_d[];  };
+layout (binding = 3) writeonly buffer DV4 { vec4  data_d4[]; };
 
 layout (push_constant) uniform parameter {
     uint nrows;
@@ -22,42 +26,82 @@ layout (push_constant) uniform parameter {
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-shared float sh[256];
+shared float red_sh[8];
+
+float wg_reduce_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (subgroupElect()) {
+        red_sh[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float tot = 0.0f;
+    const uint nsg = gl_NumSubgroups;
+    for (uint i = 0u; i < nsg; ++i) {
+        tot += red_sh[i];
+    }
+    barrier();
+    return tot;
+}
 
 void main() {
     const uint row = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
     if (row >= p.nrows) return;
 
     const uint tid = gl_LocalInvocationID.x;
-    const uint base = row * p.dim;
+    const bool use_pre = (row < p.prefix_len);
 
+    // Fast 128-bit vec4 + register-cached path (dim % 4 == 0 && dim <= 4096 -> 1 single read of X!)
+    if ((p.dim & 3u) == 0u && p.dim <= 4096u) {
+        const uint d4 = p.dim >> 2;
+        const uint base4 = row * d4;
+        vec4 rbuf[4];
+        float sum = 0.0f;
+        [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+            const uint i4 = it * 256u + tid;
+            if (i4 < d4) {
+                const vec4 x = data_x4[base4 + i4];
+                rbuf[it] = x;
+                sum += (x.x + x.y) + (x.z + x.w);
+            }
+        }
+        const float mean = wg_reduce_sum(sum) / float(p.dim);
+
+        float var_sum = 0.0f;
+        [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+            const uint i4 = it * 256u + tid;
+            if (i4 < d4) {
+                const vec4 d = rbuf[it] - vec4(mean);
+                var_sum += dot(d, d);
+            }
+        }
+        const float inv_std = inversesqrt(wg_reduce_sum(var_sum) / float(p.dim) + p.eps);
+
+        [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+            const uint i4 = it * 256u + tid;
+            if (i4 < d4) {
+                const vec4 sc = use_pre ? data_sp4[i4] : data_st4[i4];
+                data_d4[base4 + i4] = (rbuf[it] - vec4(mean)) * inv_std * (vec4(1.0f) + sc);
+            }
+        }
+        return;
+    }
+
+    // Generic fallback
+    const uint base = row * p.dim;
     float sum = 0.0f;
     for (uint i = tid; i < p.dim; i += 256u) {
         sum += data_x[base + i];
     }
-    sh[tid] = sum;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) sh[tid] += sh[tid + s];
-        barrier();
-    }
-    const float mean = sh[0] / float(p.dim);
-    barrier();
+    const float mean = wg_reduce_sum(sum) / float(p.dim);
 
     float var_sum = 0.0f;
     for (uint i = tid; i < p.dim; i += 256u) {
         const float d = data_x[base + i] - mean;
         var_sum += d * d;
     }
-    sh[tid] = var_sum;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) sh[tid] += sh[tid + s];
-        barrier();
-    }
-    const float inv_std = inversesqrt(sh[0] / float(p.dim) + p.eps);
+    const float inv_std = inversesqrt(wg_reduce_sum(var_sum) / float(p.dim) + p.eps);
 
-    if (row < p.prefix_len) {
+    if (use_pre) {
         for (uint i = tid; i < p.dim; i += 256u) {
             data_d[base + i] = (data_x[base + i] - mean) * inv_std * (1.0f + data_sp[i]);
         }

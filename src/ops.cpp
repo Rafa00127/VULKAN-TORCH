@@ -742,6 +742,23 @@ Tensor quantize_row_i8(const Tensor& x, int rot_size) {
     return Tensor(r, &g);
 }
 
+Tensor swiglu_quantize_row_i8(const Tensor& x, int rot_size) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_swiglu_quantize_row_i8(g.ctx(), x.raw(), rot_size);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor adaln_mod_quantize_row_i8(const Tensor& x, const Tensor& scale_prefix,
+                                 const Tensor& scale_target, int prefix_len,
+                                 float eps, int rot_size) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_adaln_mod_quantize_row_i8(
+        g.ctx(), x.raw(), scale_prefix.raw(), scale_target.raw(), prefix_len, eps, rot_size);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
 Tensor mul_mat_i8(const Tensor& w_q, const Tensor& x_q, const Tensor& w_scale,
                   const Tensor* x_scale, const Tensor* bias, bool out_f16) {
     Graph& g = cur();

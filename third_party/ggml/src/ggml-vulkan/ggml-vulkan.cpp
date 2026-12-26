@@ -1835,6 +1835,9 @@ struct vk_op_quantize_row_i8_push_constants {
     uint32_t K;
     uint32_t stride_d_u32;
     uint32_t rot_size;
+    uint32_t mode;
+    uint32_t prefix_len;
+    float    eps;
 };
 
 struct vk_op_mul_mat_i8_push_constants {
@@ -5985,9 +5988,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_gated_residual_f32, "gated_residual_f32", gated_residual_f32_len, gated_residual_f32_data, "main", 5, sizeof(vk_op_gated_residual_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_nchw_f32, "rms_norm_nchw_f32", rms_norm_nchw_f32_len, rms_norm_nchw_f32_data, "main", 3, sizeof(vk_op_rms_norm_nchw_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_moe_group_topk_f32, "moe_group_topk_f32", moe_group_topk_f32_len, moe_group_topk_f32_data, "main", 2, sizeof(vk_op_moe_group_topk_push_constants), {64, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_quantize_row_i8_f32, "quantize_row_i8_f32", quantize_row_i8_f32_len, quantize_row_i8_f32_data, "main", 2, sizeof(vk_op_quantize_row_i8_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_quantize_row_i8_f32, "quantize_row_i8_f32", quantize_row_i8_f32_len, quantize_row_i8_f32_data, "main", 4, sizeof(vk_op_quantize_row_i8_push_constants), {1, 1, 1}, {}, 1, true);
     if (device->fp16) {
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_row_i8_f16, "quantize_row_i8_f16", quantize_row_i8_f16_len, quantize_row_i8_f16_data, "main", 2, sizeof(vk_op_quantize_row_i8_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_row_i8_f16, "quantize_row_i8_f16", quantize_row_i8_f16_len, quantize_row_i8_f16_data, "main", 4, sizeof(vk_op_quantize_row_i8_push_constants), {1, 1, 1}, {}, 1, true);
     }
     if (device->coopmat_int_support &&
         device->coopmat_int_m == 16 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16) {
@@ -6147,24 +6150,33 @@ static void ggml_vk_load_shaders(vk_device& device) {
         uint32_t conv2d_WN = 16;  // cm1 subgroup tile; ignored by the other paths
         uint32_t conv2d_required_subgroup_size = 0;
 
+        // Keep native wave64 on RDNA3 for CoopMat1 Conv2D (4x4=16 fragments/warp fits in 64 acc VGPRs
+        // without spilling, giving +15% over wave32's 4x2 tiling); opt-in wave32 via VT_VK_CONV_W32=1.
+        const uint32_t conv2d_cm1_sg = (device->vendor_id == VK_VENDOR_ID_AMD &&
+                                        device->subgroup_size_control &&
+                                        device->subgroup_min_size <= 32 &&
+                                        getenv("VT_VK_CONV_W32") != nullptr)
+                                           ? 32u
+                                           : device->subgroup_size;
+
         const uint32_t conv2d_shmem_limit = device->properties.limits.maxComputeSharedMemorySize;
-        // Ash/Bsh are fp16 on the cm1 path and fp32 otherwise; Cst (16x16 fp32
-        // staging per subgroup) and the CRS table are cm1-only.
+        // Ash/Bsh are fp16 on the cm1 path and fp32 otherwise; Cst (2-slot 16x16 fp32
+        // staging) and packed 4-byte CRS table are cm1-only.
         auto conv2d_shmem_req = [&](uint32_t pad, uint32_t elem, bool cm1) {
             uint32_t req = (uint32_t) ((conv2d_BS.K * (conv2d_BS.CRS + pad) + conv2d_BS.CRS * (conv2d_BS.NPQ + pad)) * elem);
             if (cm1) {
-                const uint32_t nsg = conv2d_WG_SIZE / device->subgroup_size;
-                req += 16u * 16u * nsg * sizeof(float) + 2u * conv2d_BS.CRS * 16u;
+                const uint32_t nsg = conv2d_WG_SIZE / conv2d_cm1_sg;
+                const uint32_t cst_slots = nsg >= 2u ? 2u : 1u;
+                req += 16u * 16u * cst_slots * sizeof(float) + 2u * conv2d_BS.CRS * sizeof(uint32_t);
             }
             return req;
         };
 
         if (conv2d_use_cm1) {
             conv2d_SHMEM_PAD = conv2d_cm1_SHMEM_PAD;
-            // 16x16x16 fragments; WM/WN picks the subgroup tiling for each block
-            // tile (tuned by sweep: 16 frags/subgroup on the large tiles, 4-8 on
-            // the small tiles). WG_SIZE = (K/WM)*(NPQ/WN)*subgroup_size.
-            const bool sg64 = (device->subgroup_size == 64);
+            // 16x16x16 fragments; WM/WN picks the subgroup tiling for each block tile.
+            // WG_SIZE = (K/WM)*(NPQ/WN)*conv2d_cm1_sg.
+            const bool sg64 = (conv2d_cm1_sg == 64);
             switch (s) {
                 case CONV_SHAPE_128x128:
                     conv2d_BS.CRS = 32;
@@ -6172,19 +6184,19 @@ static void ggml_vk_load_shaders(vk_device& device) {
                     break;
                 case CONV_SHAPE_64x32:
                     conv2d_BS.CRS = 32;
-                    conv2d_WM = sg64 ? 32 : 16; conv2d_WN = 16;
+                    conv2d_WM = 32; conv2d_WN = 16;
                     break;
                 case CONV_SHAPE_32x256:
-                    conv2d_BS.CRS = 16;
-                    conv2d_WM = 32; conv2d_WN = 32;
+                    conv2d_BS.CRS = sg64 ? 16 : 32;
+                    conv2d_WM = sg64 ? 32 : 16; conv2d_WN = sg64 ? 32 : 64;
                     break;
                 case CONV_SHAPE_64x128:
-                    conv2d_BS.CRS = 16;
-                    conv2d_WM = 64; conv2d_WN = 64;
+                    conv2d_BS.CRS = sg64 ? 16 : 32;
+                    conv2d_WM = sg64 ? 64 : 32; conv2d_WN = sg64 ? 64 : 32;
                     break;
                 case CONV_SHAPE_64x256:
                     conv2d_BS.CRS = 32;
-                    conv2d_WM = 64; conv2d_WN = 64;
+                    conv2d_WM = sg64 ? 64 : 32; conv2d_WN = 64;
                     break;
                 default: break;
             }
@@ -6203,8 +6215,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
             }
             const uint32_t warps_M = conv2d_BS.K / conv2d_WM;
             const uint32_t warps_N = conv2d_BS.NPQ / conv2d_WN;
-            conv2d_WG_SIZE = warps_M * warps_N * device->subgroup_size;
-            conv2d_required_subgroup_size = device->subgroup_size;
+            conv2d_WG_SIZE = warps_M * warps_N * conv2d_cm1_sg;
+            conv2d_required_subgroup_size = conv2d_cm1_sg;
             if (conv2d_shmem_limit < conv2d_shmem_req(conv2d_SHMEM_PAD, sizeof(uint16_t), true)) {
                 conv2d_use_cm1 = false;
                 conv2d_BS.CRS    = conv2d_scalar_BS_CRS;
@@ -6216,10 +6228,10 @@ static void ggml_vk_load_shaders(vk_device& device) {
 
         if (getenv("VT_VK_CONV_LOG")) {
             static const char * names[] = { "128x128", "64x32", "32x256", "64x128", "64x256" };
-            GGML_LOG_INFO("VTCONV tile=%-8s K=%u CRS=%u NPQ=%u cm1=%d WM=%u WN=%u WG=%u nsg=%u shmem=%u/%u pad=%u\n",
+            GGML_LOG_INFO("VTCONV tile=%-8s K=%u CRS=%u NPQ=%u cm1=%d sg=%u WM=%u WN=%u WG=%u nsg=%u shmem=%u/%u pad=%u\n",
                           s < CONV_SHAPE_COUNT ? names[s] : "?", conv2d_BS.K, conv2d_BS.CRS, conv2d_BS.NPQ,
-                          (int) conv2d_use_cm1, conv2d_WM, conv2d_WN, conv2d_WG_SIZE,
-                          conv2d_required_subgroup_size ? (conv2d_WG_SIZE / device->subgroup_size) : 1u,
+                          (int) conv2d_use_cm1, conv2d_required_subgroup_size, conv2d_WM, conv2d_WN, conv2d_WG_SIZE,
+                          conv2d_required_subgroup_size ? (conv2d_WG_SIZE / conv2d_required_subgroup_size) : 1u,
                           conv2d_shmem_req(conv2d_SHMEM_PAD, conv2d_use_cm1 ? sizeof(uint16_t) : sizeof(float), conv2d_use_cm1),
                           conv2d_shmem_limit, conv2d_SHMEM_PAD);
         }
@@ -6233,7 +6245,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
         }
 
         std::array<uint32_t, 3> wg_denoms = { conv2d_BS.K, 1, 1 };
-        const uint32_t conv2d_num_subgroups = conv2d_required_subgroup_size ? (conv2d_WG_SIZE / device->subgroup_size) : 1u;
+        const uint32_t conv2d_num_subgroups = conv2d_required_subgroup_size ? (conv2d_WG_SIZE / conv2d_required_subgroup_size) : 1u;
         std::vector<uint32_t> spec_constants = { conv2d_WG_SIZE, conv2d_BS.K, conv2d_BS.CRS, conv2d_BS.NPQ, conv2d_TS_K, use_collectives, conv2d_SHMEM_PAD };
 
 #define CREATE_CONV(name, type_suffix, spv_suffix, num_bindings) \
@@ -10744,21 +10756,41 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
-    // FlashAttention-2 style CoopMat1 fast path for wave64 GPUs (RDNA3):
-    // Br=64 (4 wave64 subgroups x 16 Q rows), Bc=32, <=13.5 KB LDS (2 wg/CU!), zero cross-subgroup barriers.
+    // FlashAttention-2 CoopMat1 fast path for wave32-capable GPUs (RDNA3, NVIDIA):
+    // Register-resident OMat[D_TILES] (zero O LDS roundtrip in KV loop), cooperative 128B K/V loads.
+    const bool fa2_can_w32 = (ctx->device->subgroup_size == 32) ||
+                             (ctx->device->subgroup_size_control && ctx->device->subgroup_min_size <= 32);
     if (tuning_params.path == FA_COOPMAT1 &&
         k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
         gqa_ratio == 1 && HSK == HSV && (HSK == 64 || HSK == 128) &&
         N >= 64 && max_bias == 0.0f && logit_softcap == 0.0f && sinks == nullptr &&
-        ctx->device->subgroup_size == 64 && ctx->device->subgroup_shuffle &&
-        ctx->device->properties.limits.maxComputeSharedMemorySize >= 14336 &&
+        fa2_can_w32 && ctx->device->subgroup_shuffle &&
+        ctx->device->properties.limits.maxComputeSharedMemorySize >= 20480 &&
         getenv("VT_VK_NO_FA2") == nullptr) {
+        // f16acc: 64x32d2 (186 VGPRs <= 192 cliff, 18.9 KB LDS -> 50-53 TFLOPS on D=128; 57.5 TFLOPS on D=64)
+        // f32acc: 128x32d2 when N>=128 & 32KB LDS (182 VGPRs <= 192 cliff -> 44 TFLOPS on D=128; 54.5 TFLOPS on D=64)
+        const bool use_br128 = f32acc && N >= 128 &&
+                               ctx->device->properties.limits.maxComputeSharedMemorySize >= 32768;
+        uint32_t br     = use_br128 ? 128 : 64;
+        uint32_t bc     = 32;
+        uint32_t rsplit = use_br128 ? 8 : 4;
+        uint32_t dsplit = (HSK == 128) ? 2 : 1;
+        if (const char * fa2_cfg = getenv("VT_VK_FA2_CFG")) {
+            if (strcmp(fa2_cfg, "64x32d2") == 0)       { br =  64; bc = 32; rsplit = 4; dsplit = 2; }
+            else if (strcmp(fa2_cfg, "128x32d2") == 0) { br = 128; bc = 32; rsplit = 8; dsplit = 2; }
+            else if (strcmp(fa2_cfg, "64x32d1") == 0)  { br =  64; bc = 32; rsplit = 4; dsplit = 1; }
+            else if (strcmp(fa2_cfg, "128x32d1") == 0) { br = 128; bc = 32; rsplit = 8; dsplit = 1; }
+            else if (strcmp(fa2_cfg, "32x32d2") == 0)  { br =  32; bc = 32; rsplit = 2; dsplit = 2; }
+        }
+        if (HSK != 128) { dsplit = 1; }
         tuning_params.path = FA_COOPMAT1_FA2;
-        tuning_params.block_rows = 64;
-        tuning_params.block_cols = 32;
-        tuning_params.row_split = 4;
-        tuning_params.workgroup_size = 256;
-        tuning_params.d_split = 8;
+        tuning_params.block_rows = br;
+        tuning_params.block_cols = bc;
+        tuning_params.row_split = rsplit;
+        tuning_params.subgroup_size = 32;
+        tuning_params.disable_subgroups = false;
+        tuning_params.workgroup_size = rsplit * dsplit * 32;
+        tuning_params.d_split = dsplit;
         tuning_params.shmem_staging = false;
         alignment = tuning_params.block_cols;
         aligned = (KV % alignment) == 0 &&
@@ -11047,6 +11079,15 @@ static uint32_t vk_conv_cm1_crs(vk_conv_shapes s) {
 //   OC <= 32    -> 32x256 when it fills >= 24 workgroups, else 64x32
 static vk_conv_shapes ggml_vk_conv2d_select_tile_cm1(uint32_t K, uint32_t NPQ) {
     if (K > 64) {
+        // Avoid heavy K-padding waste when K sits just above a 128-multiple (e.g. K=192 in Wan2.2 VAE:
+        // 128x128 pads 192->256 (+33% wasted work), while 64x256 tiles 192 cleanly -> +17-20% faster!).
+        if (NPQ >= 4096) {
+            const uint32_t pad128 = CEIL_DIV(K, 128) * 128;
+            const uint32_t pad64  = CEIL_DIV(K,  64) *  64;
+            if (pad64 * 115u < pad128 * 100u) {
+                return CONV_SHAPE_64x256;
+            }
+        }
         return CONV_SHAPE_128x128;
     }
     if (K > 32) {
@@ -14588,13 +14629,22 @@ static void ggml_vk_moe_group_topk(ggml_backend_vk_context * ctx, vk_context& su
     ggml_vk_op_f32<vk_op_moe_group_topk_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_MOE_GROUP_TOPK, std::move(p));
 }
 
-static void ggml_vk_quantize_row_i8(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+static void ggml_vk_quantize_row_i8(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
     vk_op_quantize_row_i8_push_constants p{};
-    p.nrows        = static_cast<uint32_t>(ggml_nelements(src0) / src0->ne[0]);
-    p.K            = static_cast<uint32_t>(src0->ne[0]);
+    const uint32_t mode = static_cast<uint32_t>(dst->op_params[1]);
+    p.nrows        = static_cast<uint32_t>(ggml_nelements(dst) / dst->ne[0]);
+    p.K            = static_cast<uint32_t>(dst->ne[0] - 16);
     p.stride_d_u32 = static_cast<uint32_t>(dst->ne[0] / 4);
     p.rot_size     = static_cast<uint32_t>(dst->op_params[0]);
-    ggml_vk_op_f32<vk_op_quantize_row_i8_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_QUANTIZE_ROW_I8, std::move(p));
+    p.mode         = mode;
+    p.prefix_len   = static_cast<uint32_t>(dst->op_params[2]);
+    float eps = 1e-6f;
+    memcpy(&eps, &dst->op_params[3], sizeof(float));
+    p.eps          = eps;
+    // Always bind 4 buffers so dst is consistently at binding 3 (src1/src2 dummy-bound to src0 when unused).
+    const ggml_tensor * b1 = (mode == 2u && src1 != nullptr) ? src1 : src0;
+    const ggml_tensor * b2 = (mode == 2u && src2 != nullptr) ? src2 : src0;
+    ggml_vk_op_f32<vk_op_quantize_row_i8_push_constants>(ctx, subctx, src0, b1, b2, nullptr, dst, GGML_OP_QUANTIZE_ROW_I8, std::move(p));
 }
 
 static void ggml_vk_mul_mat_i8(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -16441,7 +16491,7 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
 
         break;
     case GGML_OP_QUANTIZE_ROW_I8:
-        ggml_vk_quantize_row_i8(ctx, compute_ctx, src0, node);
+        ggml_vk_quantize_row_i8(ctx, compute_ctx, src0, src1, src2, node);
 
         break;
     case GGML_OP_MUL_MAT_I8:
@@ -19781,11 +19831,21 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                    ggml_is_contiguous(op->src[0]) &&
                    ggml_is_contiguous(op);
         case GGML_OP_QUANTIZE_ROW_I8:
-            return (op->src[0]->type == GGML_TYPE_F32 ||
-                    (op->src[0]->type == GGML_TYPE_F16 && device->fp16)) &&
-                   op->type == GGML_TYPE_I8 &&
-                   ggml_is_contiguous(op->src[0]) &&
-                   ggml_is_contiguous(op);
+            {
+                const int32_t mode = op->op_params[1];
+                if (mode == 2) {
+                    if (!op->src[1] || !op->src[2] ||
+                        op->src[1]->type != GGML_TYPE_F32 || op->src[2]->type != GGML_TYPE_F32 ||
+                        !ggml_is_contiguous(op->src[1]) || !ggml_is_contiguous(op->src[2])) {
+                        return false;
+                    }
+                }
+                return (op->src[0]->type == GGML_TYPE_F32 ||
+                        (op->src[0]->type == GGML_TYPE_F16 && device->fp16)) &&
+                       op->type == GGML_TYPE_I8 &&
+                       ggml_is_contiguous(op->src[0]) &&
+                       ggml_is_contiguous(op);
+            }
         case GGML_OP_MUL_MAT_I8:
             return device->coopmat_int_support &&
                    device->coopmat_int_m == 16 &&

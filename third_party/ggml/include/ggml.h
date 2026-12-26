@@ -2330,6 +2330,24 @@ extern "C" {
             struct ggml_tensor  * x,
             int32_t               rot_size);
 
+    // Fused SwiGLU(gate_up) + dynamic per-row symmetric INT8 quantize (+ optional ConvRot H256).
+    // x: F32/F16 ne=[2*K, N, ...] -> I8 ne=[K+16, N, ...].
+    GGML_API struct ggml_tensor * ggml_swiglu_quantize_row_i8(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            int32_t               rot_size);
+
+    // Fused AdaLN-Mod (LayerNorm(x, eps) * (1 + scale)) + dynamic per-row INT8 quantize (+ optional ConvRot H256).
+    // x: F32/F16 ne=[K, N, ...], scale_prefix/scale_target: F32 ne=[K] -> I8 ne=[K+16, N, ...].
+    GGML_API struct ggml_tensor * ggml_adaln_mod_quantize_row_i8(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * scale_prefix,
+            struct ggml_tensor  * scale_target,
+            int32_t               prefix_len,
+            float                 eps,
+            int32_t               rot_size);
+
     // Native SINT8 x SINT8 -> SINT32 Cooperative Matrix GEMM with fused scale & optional bias epilogue.
     // w_q:     I8  ne=[K, M, ne02, ne03] (PT [M, K])
     // x_q:     I8  ne=[K or K+16, N, ne12, ne13] (PT [N, K] or packed [N, K+16] from ggml_quantize_row_i8)

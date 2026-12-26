@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import struct
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import vulkantorch as vt
@@ -15,7 +16,51 @@ from .audio_vae import AudioVAEDecoderRunner, AudioVAEEncoderRunner
 from .backbone import BailingMoeV3Runner
 from .flow import AggregatorRunner, FlowDiTRunner
 from .prompt import MingPromptBuilder, resolve_task
-from .speaker import CampPlusExtractor, load_audio_mono, save_wav
+from .speaker import CampPlusExtractor, CampPlusVulkanRunner, load_audio_mono, save_wav
+
+
+_GGUF_SCALAR_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+def _read_gguf_kv_strings(path: Path, keys: Set[str]) -> Dict[str, str]:
+    """Read selected UTF-8 string metadata entries from a GGUF v2/v3 header (< 1 ms, zero deps)."""
+    found: Dict[str, str] = {}
+
+    def _read_str(f) -> str:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return f.read(n).decode("utf-8")
+
+    def _skip_val(f, vtype: int) -> None:
+        if vtype == 8:  # STRING
+            n = struct.unpack("<Q", f.read(8))[0]
+            f.seek(n, 1)
+        elif vtype == 9:  # ARRAY
+            et, cnt = struct.unpack("<IQ", f.read(12))
+            if et in _GGUF_SCALAR_SIZES:
+                f.seek(_GGUF_SCALAR_SIZES[et] * cnt, 1)
+            else:
+                for _ in range(cnt):
+                    _skip_val(f, et)
+        elif vtype in _GGUF_SCALAR_SIZES:
+            f.seek(_GGUF_SCALAR_SIZES[vtype], 1)
+        else:
+            raise ValueError(f"Unsupported GGUF metadata type {vtype}")
+
+    with open(path, "rb") as f:
+        magic = f.read(4)
+        if magic != b"GGUF":
+            return found
+        _ver, _n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+        for _ in range(n_kv):
+            k = _read_str(f)
+            vtype = struct.unpack("<I", f.read(4))[0]
+            if k in keys and vtype == 8:
+                found[k] = _read_str(f)
+                if len(found) == len(keys):
+                    break
+            else:
+                _skip_val(f, vtype)
+    return found
 
 
 @dataclass
@@ -41,7 +86,7 @@ class MingTinyTTS:
     def __init__(
         self,
         gguf_path: str | Path,
-        model_dir: str | Path,
+        model_dir: Optional[str | Path] = None,
         *,
         exec_ctx=None,
         max_ctx: int = 1024,
@@ -49,20 +94,30 @@ class MingTinyTTS:
         _shared: Optional[dict] = None,
     ):
         self.gguf_path = Path(gguf_path)
-        self.model_dir = Path(model_dir)
+        self.model_dir = Path(model_dir) if model_dir is not None else None
         self.max_ctx = int(max_ctx)
 
         if _shared is None:
             self.rt = exec_ctx if exec_ctx is not None else vt.Runtime()
             self.exec_ctx = self.rt
             self.gpu = self.exec_ctx.gpu()
-            self.cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+
+            t0 = time.perf_counter()
+            meta = _read_gguf_kv_strings(self.gguf_path, {"ming3_tts.config_json", "ming3_tts.tokenizer_json"})
+            if "ming3_tts.config_json" in meta:
+                self.cfg = json.loads(meta["ming3_tts.config_json"])
+            elif self.model_dir is not None and (self.model_dir / "config.json").is_file():
+                self.cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+            else:
+                raise FileNotFoundError(
+                    f"GGUF {self.gguf_path} has no embedded ming3_tts.config_json; pass --model-dir with config.json."
+                )
+
             self.sample_rate = int(self.cfg["tts_config"]["sample_rate"])  # 44100
             self.pad_align_samples = int(self.cfg["audio_config"]["enc_kwargs"]["hop_size"]) * int(
                 self.cfg["audio_config"]["patch_size"]
             )  # 3528
 
-            t0 = time.perf_counter()
             self._gf = vt.GgufFile(str(self.gguf_path), self.gpu, 512 << 20)
             all_names = self._gf.names()
 
@@ -79,12 +134,28 @@ class MingTinyTTS:
                 if load_encoder
                 else {}
             )
+            self._camp_w = {k: self._gf.tensor(k) for k in all_names if k.startswith("campplus.")}
             self._istft_win = np.frombuffer(
                 self._dec_w["audio.decoder.head.istft.window"].to_bytes(), dtype=np.float32
             ).copy()
 
-            self.prompt_builder = MingPromptBuilder(self.model_dir / "tokenizer.json", self.cfg["tts_config"])
-            self.campplus = CampPlusExtractor(self.model_dir / "campplus.onnx")
+            if "ming3_tts.tokenizer_json" in meta:
+                self.prompt_builder = MingPromptBuilder(meta["ming3_tts.tokenizer_json"], self.cfg["tts_config"])
+            elif self.model_dir is not None and (self.model_dir / "tokenizer.json").is_file():
+                self.prompt_builder = MingPromptBuilder(self.model_dir / "tokenizer.json", self.cfg["tts_config"])
+            else:
+                raise FileNotFoundError(
+                    f"GGUF {self.gguf_path} has no embedded ming3_tts.tokenizer_json; pass --model-dir with tokenizer.json."
+                )
+
+            if self._camp_w:
+                self.campplus = CampPlusVulkanRunner(self.exec_ctx, self._camp_w)
+            elif self.model_dir is not None and (self.model_dir / "campplus.onnx").is_file():
+                self.campplus = CampPlusExtractor(self.model_dir / "campplus.onnx")
+            else:
+                raise FileNotFoundError(
+                    f"GGUF {self.gguf_path} has no embedded campplus.* weights; pass --model-dir with campplus.onnx."
+                )
 
             self.backbone = BailingMoeV3Runner(self.exec_ctx, self._bb_w, self.cfg["llm_config"], max_ctx=self.max_ctx)
             self.flow = FlowDiTRunner(
@@ -112,9 +183,11 @@ class MingTinyTTS:
             self._agg_w = _shared["agg_w"]
             self._dec_w = _shared["dec_w"]
             self._enc_w = _shared["enc_w"]
+            self._camp_w = _shared["camp_w"]
             self._istft_win = _shared["istft_win"]
             self.prompt_builder = _shared["prompt_builder"]
-            self.campplus = _shared["campplus"]
+            shared_camp = _shared["campplus"]
+            self.campplus = shared_camp.fork(exec_ctx) if isinstance(shared_camp, CampPlusVulkanRunner) else shared_camp
 
             self.backbone = _shared["backbone"].fork(exec_ctx)
             self.flow = FlowDiTRunner(
@@ -148,6 +221,7 @@ class MingTinyTTS:
                 "agg_w": self._agg_w,
                 "dec_w": self._dec_w,
                 "enc_w": self._enc_w,
+                "camp_w": self._camp_w,
                 "istft_win": self._istft_win,
                 "prompt_builder": self.prompt_builder,
                 "campplus": self.campplus,

@@ -248,7 +248,10 @@ class MingPromptBuilder:
     """Fast `tokenizers.Tokenizer`-backed prompt builder (zero `transformers` dependency)."""
 
     def __init__(self, tokenizer_json: str | Path, tts_config: Mapping[str, object]):
-        self.tok = Tokenizer.from_file(str(tokenizer_json))
+        if isinstance(tokenizer_json, str) and tokenizer_json.lstrip().startswith("{"):
+            self.tok = Tokenizer.from_str(tokenizer_json)
+        else:
+            self.tok = Tokenizer.from_file(str(tokenizer_json))
         self.tts_cfg = tts_config
         self.eos_id = int(tts_config.get("prompt_eos_token_id", 156895))
         self.audio_patch_id = int(tts_config["audio_patch_token_id"])  # 157164

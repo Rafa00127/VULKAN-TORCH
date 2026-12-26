@@ -289,37 +289,35 @@ class QwenImage21VAE:
             y = x.numpy()
             return y[None] if y.ndim == 3 else y
 
-        # High-res (>1MP, e.g. 2K): run conv1 + stage 0 in strips (even height steps, halo=6 -> downsample 2x)
-        # Stage 0 has conv1 (r=1) + 2 ResBlocks (r=4) + downsample2d (r=1) = halo 6; step multiple of 2
+        # High-res (>1MP, e.g. 2K): run conv1 + stage 0 in GPU-native horizontal strips
+        # inside ONE graph (zero 400+ MB PCIe roundtrip), then stages 1..4 + mid + head.
+        # Stage 0 has conv1 (r=1) + 2 ResBlocks (r=4) + downsample2d (r=1) = halo 6; step multiple of 2.
         n_strips = max(2, math.ceil((96 * H * W) / (1 << 24)))
         step = ((math.ceil(H / n_strips) + 1) // 2) * 2
         halo = 6
-        s1_out = np.empty((1, 96, H // 2, W // 2), dtype=np.float32)
-        for a in range(0, H, step):
-            b_end = min(H, a + step)
-            lo = max(0, (a - halo) & ~1)
-            hi = min(H, (b_end + halo + 1) & ~1)
-            strip_np = np.ascontiguousarray(x_np[:, :, lo:hi, :])
-            sh = hi - lo
-            g = vt.Graph(self.rt)
-            g.set_matmul_f32acc(self.f32acc)
-            with g:
-                x = g.input([1, 4, sh, W], strip_np)
-                x = _conv2d_bias(x, self.w["encoder.conv1.weight"], self.w["encoder.conv1.bias"], 1, 1)
-                x = self._encode_one_stage(x, 0, 96, 96, False, True, sh, W)
-                g.output(x)
-            g.compute()
-            y_np = x.numpy()
-            if y_np.ndim == 3:
-                y_np = y_np[None]
-            c_lo = (a - lo) // 2
-            c_hi = c_lo + (b_end - a) // 2
-            s1_out[:, :, a // 2:b_end // 2, :] = y_np[:, :, c_lo:c_hi, :]
-
-        g = vt.Graph(self.rt)
+        g = vt.Graph(self.rt, max_nodes=max(8192, 2048 + n_strips * 256))
         g.set_matmul_f32acc(self.f32acc)
         with g:
-            x = g.input([1, 96, H // 2, W // 2], s1_out)
+            x_full = g.input([1, 4, H, W], x_np)
+            strips = []
+            for a in range(0, H, step):
+                b_end = min(H, a + step)
+                lo = max(0, (a - halo) & ~1)
+                hi = min(H, (b_end + halo + 1) & ~1)
+                sh = hi - lo
+                sv = vt.view_4d(x_full, W, sh, 4, 1, W * 4, H * W * 4, 4 * H * W * 4, lo * W * 4)
+                s = vt.contiguous(sv)
+                s = _conv2d_bias(s, self.w["encoder.conv1.weight"], self.w["encoder.conv1.bias"], 1, 1)
+                s = self._encode_one_stage(s, 0, 96, 96, False, True, sh, W)
+                w2, h2 = W // 2, sh // 2
+                c_lo = (a - lo) // 2
+                c_h = (b_end - a) // 2
+                ov = vt.view_4d(s, w2, c_h, 96, 1, w2 * 4, h2 * w2 * 4, 96 * h2 * w2 * 4, c_lo * w2 * 4)
+                strips.append(vt.contiguous(ov))  # [96, c_h, W//2]
+            x = strips[0]
+            for st in strips[1:]:
+                x = vt.concat(x, st, 1)
+            x = x.reshape(1, 96, H // 2, W // 2)
             x = self._encode_stages(x, H // 2, W // 2, start_stage=1)
             g.output(x)
         g.compute()
@@ -376,65 +374,108 @@ class QwenImage21VAE:
         return mu
 
     def decode(self, z_raw: np.ndarray) -> np.ndarray:
-        """Decode raw VAE latent [1, 64, h, w] -> image [1, H, W, 4] RGBA float32 in [0, 1]."""
+        """Decode raw VAE latent [1, 64, h, w] -> image [1, H, W, 4] RGBA float32 in [0, 1].
+
+        Runs the ENTIRE decoder in a single Vulkan graph using GPU-native horizontal strips
+        for the high-res upsample tail (zero multi-GB PCIe roundtrips; ~4x faster at 1K/2K).
+        """
         z_np = np.ascontiguousarray(z_raw, dtype=np.float32)
         if z_np.ndim == 3:
             z_np = z_np[None]
         _, c, lh, lw = z_np.shape
         assert c == 64
 
-        # Stages 0, 1, 2 (lh -> 8*lh, e.g. 64->512 for 1K, 128->1024 for 2K):
-        # Run conv2 + decoder.conv1 + middle + upsamples.0 + upsamples.1 + upsamples.2 in one graph!
-        # Peak size at stage 2 output: 576 * 512 * 512 * 4 = 600 MB (for 1K) or split stage 2/3/4 for 2K.
-        def run_core(g, zi, h, w):
-            x = _conv2d_bias(zi, self.w["conv2.weight"], self.w["conv2.bias"], 1, 0)
-            x = _conv2d_bias(x, self.w["decoder.conv1.weight"], self.w["decoder.conv1.bias"], 1, 1)
-            x = self._resblock(x, "decoder.middle.0", 1152, 1152, h, w)
-            x = self._attn_block(x, "decoder.middle.1", 1152, h, w)
-            x = self._resblock(x, "decoder.middle.2", 1152, 1152, h, w)
-            # Stage 0: 1152 -> 1152, up2x (t_up=True)
-            x = self._decode_one_stage(x, 0, 1152, 1152, True, True, h, w)
-            h *= 2; w *= 2
-            # Stage 1: 1152 -> 1152, up2x (t_up=True)
-            x = self._decode_one_stage(x, 1, 1152, 1152, True, True, h, w)
-            h *= 2; w *= 2
-            # For <=1MP (e.g. 1024x1024), fuse Stage 2 into core graph to avoid a 600 MB PCIe roundtrip!
-            if lh * lw <= 4096:
-                x = self._decode_one_stage(x, 2, 1152, 576, True, True, h, w)
-            return x
+        H_out, W_out = lh * 16, lw * 16
+        # Keep peak strip working set around ~160M floats (~640 MB) so ggml_gallocr reuses
+        # VRAM cleanly across strips on 12-24 GB GPUs without ever touching host RAM.
+        use_stage2_strips = (lh * lw > 4096)
+        if use_stage2_strips:
+            n_strips = max(4, math.ceil((288 * H_out * W_out) / 160_000_000))
+            n_strips = min(n_strips, lh * 4)
+        else:
+            n_strips = max(1, math.ceil((288 * H_out * W_out) / 160_000_000))
+            n_strips = min(n_strips, lh * 8)
 
-        g = vt.Graph(self.rt)
+        g = vt.Graph(self.rt, max_nodes=max(8192, 2048 + n_strips * 512))
         g.set_matmul_f32acc(self.f32acc)
         with g:
             zi = g.input([1, 64, lh, lw], z_np)
-            x2 = run_core(g, zi, lh, lw)
-            g.output(x2)
+            x = _conv2d_bias(zi, self.w["conv2.weight"], self.w["conv2.bias"], 1, 0)
+            x = _conv2d_bias(x, self.w["decoder.conv1.weight"], self.w["decoder.conv1.bias"], 1, 1)
+            x = self._resblock(x, "decoder.middle.0", 1152, 1152, lh, lw)
+            x = self._attn_block(x, "decoder.middle.1", 1152, lh, lw)
+            x = self._resblock(x, "decoder.middle.2", 1152, 1152, lh, lw)
+            # Stage 0: 1152 -> 1152, up2x (t_up=True)
+            x = self._decode_one_stage(x, 0, 1152, 1152, True, True, lh, lw)
+            # Stage 1: 1152 -> 1152, up2x (t_up=True)
+            x = self._decode_one_stage(x, 1, 1152, 1152, True, True, lh * 2, lw * 2)
+
+            if not use_stage2_strips:
+                # Stage 2: 1152 -> 576, up2x (t_up=True) -> [1, 576, 8*lh, 8*lw]
+                x = self._decode_one_stage(x, 2, 1152, 576, True, True, lh * 4, lw * 4)
+                h2, w2 = lh * 8, lw * 8
+                if n_strips <= 1:
+                    x = self._decode_one_stage(x, 3, 576, 288, False, True, h2, w2)
+                    x = self._decode_one_stage(x, 4, 288, 144, False, False, h2 * 2, w2 * 2)
+                    x = vt.rms_norm_nchw(x, self.w["decoder.head.0.gamma"], 1e-12, True)
+                    out = _conv2d_bias(x, self.w["decoder.head.2.weight"], self.w["decoder.head.2.bias"], 1, 1)
+                else:
+                    # Fused Stage 3 + Stage 4 + Head in GPU strips (exact receptive field halo = 10 -> 11)
+                    halo = 11
+                    step = math.ceil(h2 / n_strips)
+                    strips = []
+                    for a in range(0, h2, step):
+                        b_end = min(h2, a + step)
+                        lo = max(0, a - halo)
+                        hi = min(h2, b_end + halo)
+                        sh = hi - lo
+                        sv = vt.view_4d(x, w2, sh, 576, 1, w2 * 4, h2 * w2 * 4, 576 * h2 * w2 * 4, lo * w2 * 4)
+                        s = vt.contiguous(sv)
+                        s = self._decode_one_stage(s, 3, 576, 288, False, True, sh, w2)
+                        s = self._decode_one_stage(s, 4, 288, 144, False, False, sh * 2, w2 * 2)
+                        s = vt.rms_norm_nchw(s, self.w["decoder.head.0.gamma"], 1e-12, True)
+                        s = _conv2d_bias(s, self.w["decoder.head.2.weight"], self.w["decoder.head.2.bias"], 1, 1)
+                        w3, h3 = w2 * 2, sh * 2
+                        crop_lo = (a - lo) * 2
+                        crop_h = (b_end - a) * 2
+                        ov = vt.view_4d(s, w3, crop_h, 4, 1, w3 * 4, h3 * w3 * 4, 4 * h3 * w3 * 4, crop_lo * w3 * 4)
+                        strips.append(vt.contiguous(ov))  # [4, crop_h, W_out]
+                    out = strips[0]
+                    for st in strips[1:]:
+                        out = vt.concat(out, st, 1)
+            else:
+                # >1MP (e.g. 2K): fuse Stage 2 + Stage 3 + Stage 4 + Head in GPU strips from Stage 1
+                # Exact receptive field halo in Stage 1 coords: 6 + ceil(11/2) = 12 -> 13
+                h1, w1 = lh * 4, lw * 4
+                halo = 13
+                step = math.ceil(h1 / n_strips)
+                strips = []
+                for a in range(0, h1, step):
+                    b_end = min(h1, a + step)
+                    lo = max(0, a - halo)
+                    hi = min(h1, b_end + halo)
+                    sh = hi - lo
+                    sv = vt.view_4d(x, w1, sh, 1152, 1, w1 * 4, h1 * w1 * 4, 1152 * h1 * w1 * 4, lo * w1 * 4)
+                    s = vt.contiguous(sv)
+                    s = self._decode_one_stage(s, 2, 1152, 576, True, True, sh, w1)
+                    s = self._decode_one_stage(s, 3, 576, 288, False, True, sh * 2, w1 * 2)
+                    s = self._decode_one_stage(s, 4, 288, 144, False, False, sh * 4, w1 * 4)
+                    s = vt.rms_norm_nchw(s, self.w["decoder.head.0.gamma"], 1e-12, True)
+                    s = _conv2d_bias(s, self.w["decoder.head.2.weight"], self.w["decoder.head.2.bias"], 1, 1)
+                    w4, h4 = w1 * 4, sh * 4
+                    crop_lo = (a - lo) * 4
+                    crop_h = (b_end - a) * 4
+                    ov = vt.view_4d(s, w4, crop_h, 4, 1, w4 * 4, h4 * w4 * 4, 4 * h4 * w4 * 4, crop_lo * w4 * 4)
+                    strips.append(vt.contiguous(ov))  # [4, crop_h, W_out]
+                out = strips[0]
+                for st in strips[1:]:
+                    out = vt.concat(out, st, 1)
+
+            g.output(out)
         g.compute()
-        x_np = x2.numpy()
+        x_np = out.numpy()
         if x_np.ndim == 3:
             x_np = x_np[None]
-
-        # Stage 2 (only run separately for >1MP images where core stopped at Stage 1)
-        if lh * lw > 4096:
-            x_np = self._run_strip_fn(
-                x_np,
-                lambda g, xi, sh, sw: self._decode_one_stage(xi, 2, 1152, 576, True, True, sh, sw),
-                scale=2, halo=7, max_elems=320_000_000,
-            )
-        # Stage 3 (576 -> 288, up2x, halo=7)
-        x_np = self._run_strip_fn(
-            x_np,
-            lambda g, xi, sh, sw: self._decode_one_stage(xi, 3, 576, 288, False, True, sh, sw),
-            scale=2, halo=7, max_elems=320_000_000,
-        )
-        # Stage 4 (288 -> 144, no up) + Head (144 -> 4), halo=7 (3 ResBlocks=6 + head conv3x3=1)
-        def run_tail(g, xi, sh, sw):
-            x = self._decode_one_stage(xi, 4, 288, 144, False, False, sh, sw)
-            x = vt.rms_norm_nchw(x, self.w["decoder.head.0.gamma"], 1e-12, True)
-            x = _conv2d_bias(x, self.w["decoder.head.2.weight"], self.w["decoder.head.2.bias"], 1, 1)
-            return x
-
-        x_np = self._run_strip_fn(x_np, run_tail, scale=1, halo=7, max_elems=320_000_000)
         # NCHW -> NHWC, [-1, 1] -> [0, 1] clamped
         img = np.clip((np.transpose(x_np, (0, 2, 3, 1)) + 1.0) * 0.5, 0.0, 1.0)
         return np.ascontiguousarray(img, dtype=np.float32)

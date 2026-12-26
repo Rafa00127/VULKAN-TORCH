@@ -160,8 +160,9 @@ def _box_gap(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> floa
 
 
 def _classify_plain_block(rgb: np.ndarray, blk: TextBlock) -> None:
-    """Classify whether a text block is plain horizontal printed text on a uniform solid background
-    (suitable for crisp vector typesetting in Route 2) vs stylized/vertical/artwork-overlapping text."""
+    """Classify whether a text block is plain printed text (horizontal or vertical) on a uniform
+    solid background (suitable for crisp vector typesetting in Route 2) vs stylized/SFX/
+    artwork-overlapping text."""
     H, W, _ = rgb.shape
     x0, y0, x1, y1 = blk.box
     # Sample a tight 4px ring outside the block box (tight enough not to touch panel frame lines)
@@ -191,15 +192,19 @@ def _classify_plain_block(rgb: np.ndarray, blk: TextBlock) -> None:
     dark = inner[inner_lum <= np.percentile(inner_lum, 10)]
     fg = np.median(dark, axis=0) if dark.size > 0 else np.array([20, 20, 20])
 
-    # Max line height check: huge stylized banner titles (> 65 px) go to Qwen-Image 2.1
-    max_lh = max((lb[3] - lb[1]) for lb in blk.line_boxes) if blk.line_boxes else (y1 - y0)
+    # Glyph size check: huge stylized banner titles (> 58 px) go to Qwen-Image 2.1.
+    # Horizontal blocks measure line height; vertical blocks' line_boxes are whole columns
+    # (140-273 px tall on a typical page), so measure the column width instead.
+    if blk.vertical:
+        glyph = x1 - x0
+    else:
+        glyph = max((lb[3] - lb[1]) for lb in blk.line_boxes) if blk.line_boxes else (y1 - y0)
 
     blk.bg_color = (int(round(bg[0])), int(round(bg[1])), int(round(bg[2])))
     blk.fg_color = (int(round(fg[0])), int(round(fg[1])), int(round(fg[2])))
     blk.is_plain_printed = (
-        (not blk.vertical)
-        and (ring_solid >= 0.80)
-        and (max_lh <= 58)
+        (ring_solid >= 0.80)
+        and (glyph <= 58)
         and (float(bg.mean()) >= 210.0)
         and (float(fg.mean()) <= 110.0)
     )
@@ -406,9 +411,11 @@ def verify_and_edit_tile(
     import time
     for attempt in range(max_retries + 1):
         attempts = attempt + 1
-        # Attempt 0: fast FBCache 0.18; retries: exact 25 steps (`cache=none`), higher res, new seed
+        # Attempt 0: fast FBCache 0.18; retries: exact 25 steps (`cache=none`), new seed.
+        # Keep the same resolution on retries: >=576 px saturates 24 GB VRAM and slows
+        # generation down ~10x, making retries far more expensive than they are worth.
         use_cache = "fbcache" if attempt == 0 else "none"
-        res = tile.tile_resolution if attempt == 0 else min(576, tile.tile_resolution + 64)
+        res = tile.tile_resolution
         cur_seed = seed + attempt * 101
 
         t0 = time.perf_counter()
@@ -543,20 +550,57 @@ def render_plain_blocks_vector(
     plain_blocks: List[TextBlock],
 ) -> Image.Image:
     """Route 2 helper: erase plain printed blocks with exact sampled solid bg and draw
-    crisp vector CJK text matching original line positions, font sizes, and alignment."""
+    crisp vector CJK text matching original line positions, font sizes, and alignment.
+    Vertical blocks use `manga_vt.typeset.Typesetter` (top->bottom, columns right->left);
+    horizontal blocks keep the line-by-line Pillow layout."""
     out = pil_img.convert("RGB").copy()
     draw = ImageDraw.Draw(out)
     img_w, img_h = out.size
     reg_font_path = default_cjk_font_path(bold=False)
     bold_font_path = default_cjk_font_path(bold=True)
 
+    typesetter = None
+    if any(b.vertical for b in plain_blocks):
+        _ensure_py_root()
+        from manga_vt.typeset import Typesetter
+        typesetter = Typesetter()
+
     for blk in plain_blocks:
         if not blk.dst_lines:
             continue
-        # 1. Erase each original line cleanly with sampled background color (use full block width
-        # on plain solid-background boxes so trailing glyphs like `◎` not included in spotting box are erased too)
         bx0, by0, bx1, by1 = blk.box
         bw = max(1, bx1 - bx0)
+
+        if blk.vertical:
+            # Vertical dialogue: fit the whole translation as vertical columns inside the
+            # spotted block box, using manga_vt's own vertical layout (kinsoku + rotated
+            # long-vowel marks, right-to-left columns). Fit BEFORE erasing so a block we
+            # cannot typeset keeps its original text instead of going blank.
+            text = "".join(blk.dst_lines).strip()
+            if not text:
+                continue
+            fit_box = blk.box
+            for lb in blk.line_boxes:
+                fit_box = _union_box(fit_box, lb)
+            rect = (
+                max(0, fit_box[0] - 1),
+                max(0, fit_box[1] - 1),
+                min(img_w, fit_box[2] + 1),
+                min(img_h, fit_box[3] + 1),
+            )
+            layout = typesetter.fit(text, rect, vertical=True)
+            if layout is None:
+                # Leave the original glyphs intact rather than erasing and dropping text.
+                continue
+            for lx0, ly0, lx1, ly1 in blk.line_boxes:
+                ex0, ey0 = max(0, min(lx0, bx0) - 3), max(0, min(ly0, by0) - 3)
+                ex1, ey1 = min(img_w, max(lx1, bx1) + 3), min(img_h, max(ly1, by1) + 3)
+                draw.rectangle([ex0, ey0, ex1, ey1], fill=blk.bg_color)
+            typesetter.render(out, rect, layout, fill=blk.fg_color)
+            continue
+
+        # 1. Erase each original line cleanly with sampled background color (use full block width
+        # on plain solid-background boxes so trailing glyphs like `◎` not included in spotting box are erased too)
         for lx0, ly0, lx1, ly1 in blk.line_boxes:
             ex0, ey0 = max(0, min(lx0, bx0) - 3), max(0, ly0 - 3)
             ex1, ey1 = min(img_w, max(lx1, bx1) + 4), min(img_h, ly1 + 3)

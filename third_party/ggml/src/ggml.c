@@ -4920,10 +4920,66 @@ struct ggml_tensor * ggml_quantize_row_i8(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I8, GGML_MAX_DIMS, ne);
     ggml_format_name(result, "%s (quantize_row_i8)", x->name);
 
-    ggml_set_op_params(result, &rot_size, sizeof(rot_size));
+    int32_t op_p[4] = { rot_size, 0, 0, 0 };
+    ggml_set_op_params(result, op_p, sizeof(op_p));
 
     result->op     = GGML_OP_QUANTIZE_ROW_I8;
     result->src[0] = x;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_swiglu_quantize_row_i8(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        int32_t               rot_size) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16);
+    GGML_ASSERT(x->ne[0] % 32 == 0);
+    const int64_t K = x->ne[0] / 2;
+    GGML_ASSERT(rot_size == 0 || (rot_size == 256 && K % 256 == 0));
+
+    int64_t ne[GGML_MAX_DIMS] = { K + 16, x->ne[1], x->ne[2], x->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I8, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (swiglu_quantize_row_i8)", x->name);
+
+    int32_t op_p[4] = { rot_size, 1, 0, 0 };
+    ggml_set_op_params(result, op_p, sizeof(op_p));
+
+    result->op     = GGML_OP_QUANTIZE_ROW_I8;
+    result->src[0] = x;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_adaln_mod_quantize_row_i8(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * scale_prefix,
+        struct ggml_tensor  * scale_target,
+        int32_t               prefix_len,
+        float                 eps,
+        int32_t               rot_size) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(scale_prefix) && scale_prefix->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(scale_target) && scale_target->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16);
+    GGML_ASSERT(x->ne[0] % 16 == 0);
+    GGML_ASSERT(scale_prefix->ne[0] == x->ne[0] && scale_target->ne[0] == x->ne[0]);
+    GGML_ASSERT(rot_size == 0 || (rot_size == 256 && x->ne[0] % 256 == 0));
+
+    int64_t ne[GGML_MAX_DIMS] = { x->ne[0] + 16, x->ne[1], x->ne[2], x->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I8, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (adaln_mod_quantize_row_i8)", x->name);
+
+    int32_t op_p[4] = { rot_size, 2, prefix_len, 0 };
+    memcpy(&op_p[3], &eps, sizeof(float));
+    ggml_set_op_params(result, op_p, sizeof(op_p));
+
+    result->op     = GGML_OP_QUANTIZE_ROW_I8;
+    result->src[0] = x;
+    result->src[1] = scale_prefix;
+    result->src[2] = scale_target;
 
     return result;
 }

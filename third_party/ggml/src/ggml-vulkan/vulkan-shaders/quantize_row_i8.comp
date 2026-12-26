@@ -9,29 +9,37 @@
 #ifdef X_F16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#define X_TYPE float16_t
+#define X_TYPEV4 f16vec4
 #else
-#define X_TYPE float
+#define X_TYPEV4 vec4
 #endif
 
-// 256 threads per row (= 4 groups of 64 threads; each 64-thread group transforms one 256-elem Hadamard block)
+// 256 threads per row (= 4 groups of 64 threads; each 64-thread group transforms one 256-elem Hadamard block).
+// Supports 3 modes via p.mode:
+//   0: plain quantize_row_i8(x, rot_size)                     [x: nrows x K]
+//   1: fused swiglu_quantize_row_i8(gate_up, rot_size)        [x: nrows x 2K -> silu(x[:,:K])*x[:,K:]]
+//   2: fused adaln_mod_quantize_row_i8(x, sp, st, pre, eps)   [x: nrows x K, sp/st: K F32]
+// Register-cached (vec4 rbuf[12]) for K <= 12288 -> single global read of X and zero 16KB row_cache LDS!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(binding = 0) readonly  buffer X { X_TYPE data_x[]; };
-layout(binding = 1) writeonly buffer D { uint   data_d_u32[]; };
+layout(binding = 0) readonly  buffer X  { X_TYPEV4 data_x4[];  };
+layout(binding = 1) readonly  buffer SP { vec4     data_sp4[]; };
+layout(binding = 2) readonly  buffer ST { vec4     data_st4[]; };
+layout(binding = 3) writeonly buffer D  { uint     data_d_u32[]; };
 
 layout(push_constant) uniform parameter {
     uint nrows;
-    uint K;             // multiple of 16 (and 256 if rot_size == 256)
+    uint K;             // output int8 width (multiple of 16, and 256 if rot_size == 256)
     uint stride_d_u32;  // (K + 16) / 4
     uint rot_size;      // 0 = plain symmetric per-row int8, 256 = ConvRot Regular-Hadamard-256
+    uint mode;          // 0 = plain, 1 = swiglu, 2 = adaln_mod
+    uint prefix_len;    // mode == 2: rows < prefix_len use SP, else ST
+    float eps;          // mode == 2: LayerNorm epsilon
 } p;
 
-// Cache rotated row in LDS when K <= 4096 (16 KB) so Pass 2 avoids re-reading global memory
-shared float row_cache[4096];
 // Scratch for Stage 3 of H256 when gl_SubgroupSize == 32 (wave32 GPUs)
 shared vec4  h_stage[256];
-shared float red_amax[8];
+shared float red_sh[8];
 
 vec4 hadamard256_vec4(vec4 v, uint tid) {
     // Stage 0: stride 1 (in-register R4)
@@ -75,10 +83,49 @@ vec4 hadamard256_vec4(vec4 v, uint tid) {
     return v * 0.0625;  // 1 / sqrt(256)
 }
 
+float wg_reduce_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (subgroupElect()) {
+        red_sh[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float tot = 0.0;
+    const uint nsg = gl_NumSubgroups;
+    for (uint i = 0u; i < nsg; ++i) {
+        tot += red_sh[i];
+    }
+    barrier();
+    return tot;
+}
+
+float wg_reduce_max(float v) {
+    float sg = subgroupMax(v);
+    if (subgroupElect()) {
+        red_sh[gl_SubgroupID] = sg;
+    }
+    barrier();
+    float mx = 0.0;
+    const uint nsg = gl_NumSubgroups;
+    for (uint i = 0u; i < nsg; ++i) {
+        mx = max(mx, red_sh[i]);
+    }
+    return mx;
+}
+
 uint pack_i8x4(vec4 v, float inv_scale) {
     ivec4 q = clamp(ivec4(roundEven(v * inv_scale)), ivec4(-127), ivec4(127));
     uvec4 u = uvec4(q) & 0xFFu;
     return u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+}
+
+vec4 load_plain_or_swiglu(uint row, uint K4, uint idx4, bool is_swiglu) {
+    if (is_swiglu) {
+        const uint row_x4 = row * (2u * K4);
+        const vec4 a = vec4(data_x4[row_x4 + idx4]);
+        const vec4 b = vec4(data_x4[row_x4 + K4 + idx4]);
+        return (a / (vec4(1.0) + exp(-a))) * b;
+    }
+    return vec4(data_x4[row * K4 + idx4]);
 }
 
 void main() {
@@ -88,89 +135,199 @@ void main() {
     }
 
     const uint tid = gl_LocalInvocationID.x;
-    const uint row_x = row * p.K;
     const uint row_d = row * p.stride_d_u32;
     const uint K4 = p.K >> 2;
-    const bool use_cache = (p.K <= 4096u);
     const bool do_rot = (p.rot_size == 256u);
 
     float local_max = 0.0;
+    vec4 rbuf[12];  // Caches up to 12*256*4 = 12288 floats completely in VGPRs!
 
-    // Pass 1: load (+ optional H256) and find row amax
-    for (uint base4 = 0; base4 < K4; base4 += 256u) {
-        const uint idx4 = base4 + tid;
-        vec4 v = vec4(0.0);
-        if (idx4 < K4) {
-            const uint k = idx4 << 2;
-            v = vec4(float(data_x[row_x + k + 0]),
-                     float(data_x[row_x + k + 1]),
-                     float(data_x[row_x + k + 2]),
-                     float(data_x[row_x + k + 3]));
+    if (p.mode == 2u) {
+        // Fused AdaLN-Mod + optional H256 + dynamic INT8 row quantize
+        const uint row_x4 = row * K4;
+        const bool use_pre = (row < p.prefix_len);
+
+        if (K4 <= 3072u) {
+            float sum = 0.0;
+            [[unroll]] for (uint it = 0u; it < 12u; ++it) {
+                const uint idx4 = it * 256u + tid;
+                vec4 x = vec4(0.0);
+                if (idx4 < K4) {
+                    x = vec4(data_x4[row_x4 + idx4]);
+                    sum += (x.x + x.y) + (x.z + x.w);
+                }
+                rbuf[it] = x;
+            }
+            const float mean = wg_reduce_sum(sum) / float(p.K);
+
+            float var_sum = 0.0;
+            [[unroll]] for (uint it = 0u; it < 12u; ++it) {
+                const uint idx4 = it * 256u + tid;
+                if (idx4 < K4) {
+                    const vec4 d = rbuf[it] - vec4(mean);
+                    var_sum += dot(d, d);
+                }
+            }
+            const float inv_std = inversesqrt(wg_reduce_sum(var_sum) / float(p.K) + p.eps);
+
+            [[unroll]] for (uint it = 0u; it < 12u; ++it) {
+                const uint base4 = it * 256u;
+                if (base4 < K4) {
+                    const uint idx4 = base4 + tid;
+                    vec4 v = vec4(0.0);
+                    if (idx4 < K4) {
+                        const vec4 sc = use_pre ? data_sp4[idx4] : data_st4[idx4];
+                        v = (rbuf[it] - vec4(mean)) * inv_std * (vec4(1.0) + sc);
+                    }
+                    if (do_rot) {
+                        v = hadamard256_vec4(v, tid);
+                    }
+                    rbuf[it] = v;
+                    if (idx4 < K4) {
+                        const vec4 av = abs(v);
+                        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+                    }
+                }
+            }
+
+            const float amax  = wg_reduce_max(local_max);
+            const float scale = (amax > 0.0) ? (amax / 127.0) : 1.0;
+            const float inv_s = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+            [[unroll]] for (uint it = 0u; it < 12u; ++it) {
+                const uint idx4 = it * 256u + tid;
+                if (idx4 < K4) {
+                    data_d_u32[row_d + idx4] = pack_i8x4(rbuf[it], inv_s);
+                }
+            }
+            if (tid == 0u) {
+                data_d_u32[row_d + K4 + 0u] = floatBitsToUint(scale);
+                data_d_u32[row_d + K4 + 1u] = 0u;
+                data_d_u32[row_d + K4 + 2u] = 0u;
+                data_d_u32[row_d + K4 + 3u] = 0u;
+            }
+            return;
         }
-        if (do_rot) {
-            v = hadamard256_vec4(v, tid);
-        }
-        if (idx4 < K4) {
-            const vec4 av = abs(v);
-            local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
-            if (use_cache) {
-                const uint k = idx4 << 2;
-                row_cache[k + 0] = v.x;
-                row_cache[k + 1] = v.y;
-                row_cache[k + 2] = v.z;
-                row_cache[k + 3] = v.w;
+
+        // Large-K fallback (K > 12288)
+        float sum = 0.0;
+        for (uint base4 = 0u; base4 < K4; base4 += 256u) {
+            const uint idx4 = base4 + tid;
+            if (idx4 < K4) {
+                const vec4 x = vec4(data_x4[row_x4 + idx4]);
+                sum += (x.x + x.y) + (x.z + x.w);
             }
         }
-    }
-
-    // Workgroup max reduction
-    float sg_max = subgroupMax(local_max);
-    if (subgroupElect()) {
-        red_amax[gl_SubgroupID] = sg_max;
-    }
-    barrier();
-
-    const uint num_sg = gl_NumSubgroups;
-    float amax = 0.0;
-    for (uint i = 0; i < num_sg; i++) {
-        amax = max(amax, red_amax[i]);
-    }
-
-    const float scale = (amax > 0.0) ? (amax / 127.0) : 1.0;
-    const float inv_s = (amax > 0.0) ? (127.0 / amax) : 0.0;
-
-    // Pass 2: quantize and pack 4 int8s per uint32
-    if (use_cache) {
-        for (uint idx4 = tid; idx4 < K4; idx4 += 256u) {
-            const uint k = idx4 << 2;
-            vec4 v = vec4(row_cache[k + 0], row_cache[k + 1], row_cache[k + 2], row_cache[k + 3]);
-            data_d_u32[row_d + idx4] = pack_i8x4(v, inv_s);
+        const float mean = wg_reduce_sum(sum) / float(p.K);
+        float var_sum = 0.0;
+        for (uint base4 = 0u; base4 < K4; base4 += 256u) {
+            const uint idx4 = base4 + tid;
+            if (idx4 < K4) {
+                const vec4 d = vec4(data_x4[row_x4 + idx4]) - vec4(mean);
+                var_sum += dot(d, d);
+            }
         }
-    } else {
-        for (uint base4 = 0; base4 < K4; base4 += 256u) {
+        const float inv_std = inversesqrt(wg_reduce_sum(var_sum) / float(p.K) + p.eps);
+        for (uint base4 = 0u; base4 < K4; base4 += 256u) {
             const uint idx4 = base4 + tid;
             vec4 v = vec4(0.0);
             if (idx4 < K4) {
-                const uint k = idx4 << 2;
-                v = vec4(float(data_x[row_x + k + 0]),
-                         float(data_x[row_x + k + 1]),
-                         float(data_x[row_x + k + 2]),
-                         float(data_x[row_x + k + 3]));
+                const vec4 sc = use_pre ? data_sp4[idx4] : data_st4[idx4];
+                v = (vec4(data_x4[row_x4 + idx4]) - vec4(mean)) * inv_std * (vec4(1.0) + sc);
             }
-            if (do_rot) {
-                v = hadamard256_vec4(v, tid);
-            }
+            if (do_rot) v = hadamard256_vec4(v, tid);
             if (idx4 < K4) {
-                data_d_u32[row_d + idx4] = pack_i8x4(v, inv_s);
+                const vec4 av = abs(v);
+                local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
             }
         }
+        const float amax  = wg_reduce_max(local_max);
+        const float scale = (amax > 0.0) ? (amax / 127.0) : 1.0;
+        const float inv_s = (amax > 0.0) ? (127.0 / amax) : 0.0;
+        for (uint base4 = 0u; base4 < K4; base4 += 256u) {
+            const uint idx4 = base4 + tid;
+            vec4 v = vec4(0.0);
+            if (idx4 < K4) {
+                const vec4 sc = use_pre ? data_sp4[idx4] : data_st4[idx4];
+                v = (vec4(data_x4[row_x4 + idx4]) - vec4(mean)) * inv_std * (vec4(1.0) + sc);
+            }
+            if (do_rot) v = hadamard256_vec4(v, tid);
+            if (idx4 < K4) data_d_u32[row_d + idx4] = pack_i8x4(v, inv_s);
+        }
+        if (tid == 0u) {
+            data_d_u32[row_d + K4 + 0u] = floatBitsToUint(scale);
+            data_d_u32[row_d + K4 + 1u] = 0u;
+            data_d_u32[row_d + K4 + 2u] = 0u;
+            data_d_u32[row_d + K4 + 3u] = 0u;
+        }
+        return;
     }
 
-    // Write packed row scale at byte offset K (+ 12 bytes zero pad for 16B alignment)
+    // Mode 0 (plain) and Mode 1 (fused SwiGLU)
+    const bool is_swiglu = (p.mode == 1u);
+
+    if (K4 <= 3072u) {
+        [[unroll]] for (uint it = 0u; it < 12u; ++it) {
+            const uint base4 = it * 256u;
+            vec4 v = vec4(0.0);
+            if (base4 < K4) {
+                const uint idx4 = base4 + tid;
+                if (idx4 < K4) {
+                    v = load_plain_or_swiglu(row, K4, idx4, is_swiglu);
+                }
+                if (do_rot) {
+                    v = hadamard256_vec4(v, tid);
+                }
+                if (idx4 < K4) {
+                    const vec4 av = abs(v);
+                    local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+                }
+            }
+            rbuf[it] = v;
+        }
+
+        const float amax  = wg_reduce_max(local_max);
+        const float scale = (amax > 0.0) ? (amax / 127.0) : 1.0;
+        const float inv_s = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+        [[unroll]] for (uint it = 0u; it < 12u; ++it) {
+            const uint idx4 = it * 256u + tid;
+            if (idx4 < K4) {
+                data_d_u32[row_d + idx4] = pack_i8x4(rbuf[it], inv_s);
+            }
+        }
+        if (tid == 0u) {
+            data_d_u32[row_d + K4 + 0u] = floatBitsToUint(scale);
+            data_d_u32[row_d + K4 + 1u] = 0u;
+            data_d_u32[row_d + K4 + 2u] = 0u;
+            data_d_u32[row_d + K4 + 3u] = 0u;
+        }
+        return;
+    }
+
+    // Large-K fallback (K > 12288)
+    for (uint base4 = 0u; base4 < K4; base4 += 256u) {
+        const uint idx4 = base4 + tid;
+        vec4 v = (idx4 < K4) ? load_plain_or_swiglu(row, K4, idx4, is_swiglu) : vec4(0.0);
+        if (do_rot) v = hadamard256_vec4(v, tid);
+        if (idx4 < K4) {
+            const vec4 av = abs(v);
+            local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+        }
+    }
+    const float amax  = wg_reduce_max(local_max);
+    const float scale = (amax > 0.0) ? (amax / 127.0) : 1.0;
+    const float inv_s = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    for (uint base4 = 0u; base4 < K4; base4 += 256u) {
+        const uint idx4 = base4 + tid;
+        vec4 v = (idx4 < K4) ? load_plain_or_swiglu(row, K4, idx4, is_swiglu) : vec4(0.0);
+        if (do_rot) v = hadamard256_vec4(v, tid);
+        if (idx4 < K4) data_d_u32[row_d + idx4] = pack_i8x4(v, inv_s);
+    }
     if (tid == 0u) {
-        data_d_u32[row_d + K4 + 0] = floatBitsToUint(scale);
-        data_d_u32[row_d + K4 + 1] = 0u;
-        data_d_u32[row_d + K4 + 2] = 0u;
-        data_d_u32[row_d + K4 + 3] = 0u;
+        data_d_u32[row_d + K4 + 0u] = floatBitsToUint(scale);
+        data_d_u32[row_d + K4 + 1u] = 0u;
+        data_d_u32[row_d + K4 + 2u] = 0u;
+        data_d_u32[row_d + K4 + 3u] = 0u;
     }
 }

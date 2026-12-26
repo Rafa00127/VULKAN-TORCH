@@ -508,6 +508,13 @@ PYBIND11_MODULE(_vulkantorch, m) {
     m.def("quantize_row_i8", &quantize_row_i8, py::arg("x"), py::arg("rot_size") = 0,
           "Dynamic per-row symmetric INT8 quantize (rot_size=256 enables ConvRot Regular-Hadamard-256). "
           "Returns packed I8 [..., N, K+16] with fp32 row scale at offset K.");
+    m.def("swiglu_quantize_row_i8", &swiglu_quantize_row_i8, py::arg("x"), py::arg("rot_size") = 0,
+          "Fused SwiGLU(gate_up) + dynamic per-row INT8 quantize (+ optional ConvRot H256). "
+          "x: F32/F16 [..., N, 2*K] -> packed I8 [..., N, K+16].");
+    m.def("adaln_mod_quantize_row_i8", &adaln_mod_quantize_row_i8,
+          py::arg("x"), py::arg("scale_prefix"), py::arg("scale_target"),
+          py::arg("prefix_len") = 0, py::arg("eps") = 1e-6f, py::arg("rot_size") = 0,
+          "Fused AdaLN-Mod + dynamic per-row INT8 quantize (+ optional ConvRot H256).");
     m.def(
         "int8_gemm",
         [](const Tensor& x_q, const Tensor& w_q, const Tensor& w_scale,

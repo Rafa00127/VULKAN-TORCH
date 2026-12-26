@@ -11,7 +11,12 @@ from .tts import MingTinyTTS
 def main() -> None:
     ap = argparse.ArgumentParser(description="Ming-3.0-tts-tiny inference on VulkanTorch")
     ap.add_argument("--gguf", type=Path, default=Path(r"model\ming-tiny\ming-3.0-tts-tiny-q8_0.gguf"))
-    ap.add_argument("--model-dir", type=Path, default=Path(r"model\ming-tiny\Ming-3.0-tts-tiny"))
+    ap.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help="Optional legacy HF dir (config.json, tokenizer.json, campplus.onnx); not needed for self-contained GGUFs.",
+    )
     ap.add_argument("--task", default="seed")
     ap.add_argument("--text", required=True)
     ap.add_argument("--prompt-wav", action="append", default=None)

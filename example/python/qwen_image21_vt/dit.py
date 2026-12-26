@@ -379,21 +379,35 @@ class QwenImage21DiT:
 
         d_row_bytes = self.HEAD_DIM * 2  # F16 stride along seq dim
 
-        def qkv_proj(xn: vt.Tensor, bp: str, seq_len: int):
+        def qkv_proj_from_h(h_in: vt.Tensor, s_mod: vt.Tensor, bp: str, seq_len: int):
             qk = f"{bp}.attn.to_q.weight"
             kk = f"{bp}.attn.to_k.weight"
             vk = f"{bp}.attn.to_v.weight"
             if qk in self.w_scales:
-                # Share one ConvRot dynamic row-quantization pass across Q, K, V!
-                xn_q = vt.quantize_row_i8(xn, self.w_rot[qk])
+                # Fused AdaLN-Mod + ConvRot H256 + dynamic INT8 row-quantize shared across Q, K, V!
+                # Emit V directly in F16 (halves DRAM traffic before F16 KV-cache copy).
+                xn_q = vt.adaln_mod_quantize_row_i8(h_in, s_mod, s_mod, 0, self.EPS, self.w_rot[qk])
                 q = vt.int8_gemm(xn_q, self.w[qk], self.w_scales[qk], None, None, False).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
                 k = vt.int8_gemm(xn_q, self.w[kk], self.w_scales[kk], None, None, False).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
-                v = vt.int8_gemm(xn_q, self.w[vk], self.w_scales[vk], None, None, False).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+                v = vt.int8_gemm(xn_q, self.w[vk], self.w_scales[vk], None, None, True).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
                 return q, k, v
+            xn = vt.adaln_mod(h_in, s_mod, s_mod, 0, self.EPS)
             q = vt.linear(xn, self.w[qk]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
             k = vt.linear(xn, self.w[kk]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
             v = vt.linear(xn, self.w[vk]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
             return q, k, v
+
+        def mlp_from_h(h_in: vt.Tensor, s_mod: vt.Tensor, bp: str) -> vt.Tensor:
+            guk = f"{bp}.img_mlp.gate_up.weight"
+            ok  = f"{bp}.img_mlp.out.weight"
+            if guk in self.w_scales and ok in self.w_scales:
+                # Fused AdaLN+ConvRot -> F16 gate_up (halves 402MB->201MB!) -> Fused SwiGLU+ConvRot -> out!
+                xn2_q = vt.adaln_mod_quantize_row_i8(h_in, s_mod, s_mod, 0, self.EPS, self.w_rot[guk])
+                gate_up = vt.int8_gemm(xn2_q, self.w[guk], self.w_scales[guk], None, None, True)
+                mid_q = vt.swiglu_quantize_row_i8(gate_up, self.w_rot[ok])
+                return vt.int8_gemm(mid_q, self.w[ok], self.w_scales[ok], None, None, False)
+            xn2 = vt.adaln_mod(h_in, s_mod, s_mod, 0, self.EPS)
+            return self._linear(vt.swiglu(self._linear(xn2, guk)), ok)
 
         # 1. Run one-shot Prefix Pass (with t = 0 modulation) to populate F16 Prefix KV Cache!
         if prefix_len > 0:
@@ -413,8 +427,7 @@ class QwenImage21DiT:
                 copies = []
                 for i in range(self.NUM_LAYERS):
                     bp = f"transformer_blocks.{i}"
-                    xn = vt.adaln_mod(h_pre, s1, s1, 0, self.EPS)
-                    q, k, v = qkv_proj(xn, bp, prefix_len)
+                    q, k, v = qkv_proj_from_h(h_pre, s1, bp, prefix_len)
 
                     q = vt.rms_norm_rope_pe(q, self.w[f"{bp}.attn.norm_q.weight"], pe_pre, self.EPS, True, False)
                     k_f16 = vt.rms_norm_rope_pe(k, self.w[f"{bp}.attn.norm_k.weight"], pe_pre, self.EPS, True, True)
@@ -438,23 +451,23 @@ class QwenImage21DiT:
                     # Last layer doesn't need attention/MLP for prefix tokens (only K/V are used by target!)
                     if i < self.NUM_LAYERS - 1:
                         # For flash_attn in prefix pass, read contiguous v_f16 (when zero_copy, v_pre_dst is strided)
-                        v_f16 = vt.cast(vt.contiguous(v_perm), vt.F16) if zero_copy else cv
+                        if zero_copy:
+                            v_c = vt.contiguous(v_perm)
+                            v_f16 = v_c if v_c.dtype == vt.F16 else vt.cast(v_c, vt.F16)
+                        else:
+                            v_f16 = cv
                         attn = vt.flash_attn(q, k_f16, v_f16, mask_pre, scale).reshape(prefix_len, self.INNER_DIM)
                         attn_out = self._linear(attn, f"{bp}.attn.to_out.0.weight")
                         h_pre = vt.gated_residual(h_pre, attn_out, g1, g1, 0)
 
-                        xn2 = vt.adaln_mod(h_pre, s2, s2, 0, self.EPS)
-                        mlp = self._linear(
-                            vt.swiglu(self._linear(xn2, f"{bp}.img_mlp.gate_up.weight")),
-                            f"{bp}.img_mlp.out.weight",
-                        )
+                        mlp = mlp_from_h(h_pre, s2, bp)
                         h_pre = vt.gated_residual(h_pre, mlp, g2, g2, 0)
 
                 g_pre.output(*copies)
             g_pre.compute()
             # Release prefix graph VRAM before allocating the static target-step graph
             del g_pre, copies, h_pre, pe_pre, mask_pre, t0_in, prefix_hidden_np, s1, g1, s2, g2
-            del q, k, v, k_f16, v_perm, ck, cv, xn
+            del q, k, v, k_f16, v_perm, ck, cv
             gc.collect()
 
         # 2. Build reusable static Vulkan graph(s) for ALL denoising steps (target tokens ONLY!)
@@ -466,8 +479,7 @@ class QwenImage21DiT:
         def run_target_block(g_cur: vt.Graph, h: vt.Tensor, i: int,
                              s1: vt.Tensor, g1: vt.Tensor, s2: vt.Tensor, g2: vt.Tensor) -> vt.Tensor:
             bp = f"transformer_blocks.{i}"
-            xn = vt.adaln_mod(h, s1, s1, 0, self.EPS)
-            q, k, v = qkv_proj(xn, bp, target_len)
+            q, k, v = qkv_proj_from_h(h, s1, bp, target_len)
 
             q = vt.rms_norm_rope_pe(q, self.w[f"{bp}.attn.norm_q.weight"], pe_tgt_t, self.EPS, True, False)
             k_f16 = vt.rms_norm_rope_pe(k, self.w[f"{bp}.attn.norm_k.weight"], pe_tgt_t, self.EPS, True, True)
@@ -496,11 +508,7 @@ class QwenImage21DiT:
             attn_out = self._linear(attn, f"{bp}.attn.to_out.0.weight")
             h = vt.gated_residual(h, attn_out, g1, g1, 0)
 
-            xn2 = vt.adaln_mod(h, s2, s2, 0, self.EPS)
-            mlp = self._linear(
-                vt.swiglu(self._linear(xn2, f"{bp}.img_mlp.gate_up.weight")),
-                f"{bp}.img_mlp.out.weight",
-            )
+            mlp = mlp_from_h(h, s2, bp)
             return vt.gated_residual(h, mlp, g2, g2, 0)
 
         if not enable_fbcache:
