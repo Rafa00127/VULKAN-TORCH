@@ -187,6 +187,19 @@ Tensor adaln_mod(const Tensor& x, const Tensor& scale_prefix, const Tensor& scal
 Tensor gated_residual(const Tensor& x, const Tensor& y, const Tensor& gate_prefix,
                       const Tensor& gate_target, int prefix_len = 0);
 Tensor rms_norm_nchw(const Tensor& x, const Tensor& gamma, float eps = 1e-12f, bool silu = false);
+// Dynamic per-row symmetric INT8 quantization (optional ConvRot Regular-Hadamard-256 when rot_size=256).
+// x: F32/F16 PT [..., N, K] -> I8 PT [..., N, K+16] (packed codes + fp32 row scale at offset K).
+Tensor quantize_row_i8(const Tensor& x, int rot_size = 0);
+// Native SINT8 x SINT8 -> SINT32 Cooperative Matrix GEMM with fused scale & optional bias epilogue.
+// x_q: I8 PT [..., N, K] (with x_scale) or packed [..., N, K+16] (with empty x_scale)
+// w_q: I8 PT [M, K], w_scale: F32 [M] or [1], bias: optional F32 [M].
+// Returns F32 or F16 PT [..., N, M].
+Tensor mul_mat_i8(const Tensor& w_q, const Tensor& x_q, const Tensor& w_scale,
+                  const Tensor* x_scale = nullptr, const Tensor* bias = nullptr,
+                  bool out_f16 = false);
+// Convenience W8A8 linear: quantize_row_i8(x, rot_size) -> mul_mat_i8(w_q, x_packed, w_scale, nullptr, bias).
+Tensor int8_linear(const Tensor& x, const Tensor& w_q, const Tensor& w_scale,
+                   const Tensor* bias = nullptr, int rot_size = 0, bool out_f16 = false);
 
 // 2D real FFT pair (ortho rfft2 / irfft2). r2c: PT [C,H,W] -> PT [2C,Wf,H]
 // ([all Re | all Im], spatial axes swapped); c2r: inverse back to [C,H,W].

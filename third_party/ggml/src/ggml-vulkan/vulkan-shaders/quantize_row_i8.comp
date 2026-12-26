@@ -1,0 +1,176 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifdef X_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define X_TYPE float16_t
+#else
+#define X_TYPE float
+#endif
+
+// 256 threads per row (= 4 groups of 64 threads; each 64-thread group transforms one 256-elem Hadamard block)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer X { X_TYPE data_x[]; };
+layout(binding = 1) writeonly buffer D { uint   data_d_u32[]; };
+
+layout(push_constant) uniform parameter {
+    uint nrows;
+    uint K;             // multiple of 16 (and 256 if rot_size == 256)
+    uint stride_d_u32;  // (K + 16) / 4
+    uint rot_size;      // 0 = plain symmetric per-row int8, 256 = ConvRot Regular-Hadamard-256
+} p;
+
+// Cache rotated row in LDS when K <= 4096 (16 KB) so Pass 2 avoids re-reading global memory
+shared float row_cache[4096];
+// Scratch for Stage 3 of H256 when gl_SubgroupSize == 32 (wave32 GPUs)
+shared vec4  h_stage[256];
+shared float red_amax[8];
+
+vec4 hadamard256_vec4(vec4 v, uint tid) {
+    // Stage 0: stride 1 (in-register R4)
+    float s = v.x + v.y + v.z + v.w;
+    v = vec4(s - 2.0 * v.w, s - 2.0 * v.z, s - 2.0 * v.y, s - 2.0 * v.x);
+
+    // Stage 1: stride 4 (lanes xor 1,2,3)
+    {
+        vec4 v1 = subgroupShuffleXor(v, 1);
+        vec4 v2 = subgroupShuffleXor(v, 2);
+        vec4 v3 = subgroupShuffleXor(v, 3);
+        v = (v + v1 + v2 + v3) - 2.0 * v3;
+    }
+
+    // Stage 2: stride 16 (lanes xor 4,8,12)
+    {
+        vec4 v1 = subgroupShuffleXor(v, 4);
+        vec4 v2 = subgroupShuffleXor(v, 8);
+        vec4 v3 = subgroupShuffleXor(v, 12);
+        v = (v + v1 + v2 + v3) - 2.0 * v3;
+    }
+
+    // Stage 3: stride 64 (lanes xor 16,32,48)
+    if (gl_SubgroupSize >= 64u) {
+        vec4 v1 = subgroupShuffleXor(v, 16);
+        vec4 v2 = subgroupShuffleXor(v, 32);
+        vec4 v3 = subgroupShuffleXor(v, 48);
+        v = (v + v1 + v2 + v3) - 2.0 * v3;
+    } else {
+        h_stage[tid] = v;
+        barrier();
+        uint g64 = tid & ~63u;
+        uint l64 = tid & 63u;
+        vec4 v1 = h_stage[g64 | (l64 ^ 16u)];
+        vec4 v2 = h_stage[g64 | (l64 ^ 32u)];
+        vec4 v3 = h_stage[g64 | (l64 ^ 48u)];
+        v = (v + v1 + v2 + v3) - 2.0 * v3;
+        barrier();
+    }
+
+    return v * 0.0625;  // 1 / sqrt(256)
+}
+
+uint pack_i8x4(vec4 v, float inv_scale) {
+    ivec4 q = clamp(ivec4(roundEven(v * inv_scale)), ivec4(-127), ivec4(127));
+    uvec4 u = uvec4(q) & 0xFFu;
+    return u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 512u + gl_WorkGroupID.z * 262144u;
+    if (row >= p.nrows) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row_x = row * p.K;
+    const uint row_d = row * p.stride_d_u32;
+    const uint K4 = p.K >> 2;
+    const bool use_cache = (p.K <= 4096u);
+    const bool do_rot = (p.rot_size == 256u);
+
+    float local_max = 0.0;
+
+    // Pass 1: load (+ optional H256) and find row amax
+    for (uint base4 = 0; base4 < K4; base4 += 256u) {
+        const uint idx4 = base4 + tid;
+        vec4 v = vec4(0.0);
+        if (idx4 < K4) {
+            const uint k = idx4 << 2;
+            v = vec4(float(data_x[row_x + k + 0]),
+                     float(data_x[row_x + k + 1]),
+                     float(data_x[row_x + k + 2]),
+                     float(data_x[row_x + k + 3]));
+        }
+        if (do_rot) {
+            v = hadamard256_vec4(v, tid);
+        }
+        if (idx4 < K4) {
+            const vec4 av = abs(v);
+            local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+            if (use_cache) {
+                const uint k = idx4 << 2;
+                row_cache[k + 0] = v.x;
+                row_cache[k + 1] = v.y;
+                row_cache[k + 2] = v.z;
+                row_cache[k + 3] = v.w;
+            }
+        }
+    }
+
+    // Workgroup max reduction
+    float sg_max = subgroupMax(local_max);
+    if (subgroupElect()) {
+        red_amax[gl_SubgroupID] = sg_max;
+    }
+    barrier();
+
+    const uint num_sg = gl_NumSubgroups;
+    float amax = 0.0;
+    for (uint i = 0; i < num_sg; i++) {
+        amax = max(amax, red_amax[i]);
+    }
+
+    const float scale = (amax > 0.0) ? (amax / 127.0) : 1.0;
+    const float inv_s = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+    // Pass 2: quantize and pack 4 int8s per uint32
+    if (use_cache) {
+        for (uint idx4 = tid; idx4 < K4; idx4 += 256u) {
+            const uint k = idx4 << 2;
+            vec4 v = vec4(row_cache[k + 0], row_cache[k + 1], row_cache[k + 2], row_cache[k + 3]);
+            data_d_u32[row_d + idx4] = pack_i8x4(v, inv_s);
+        }
+    } else {
+        for (uint base4 = 0; base4 < K4; base4 += 256u) {
+            const uint idx4 = base4 + tid;
+            vec4 v = vec4(0.0);
+            if (idx4 < K4) {
+                const uint k = idx4 << 2;
+                v = vec4(float(data_x[row_x + k + 0]),
+                         float(data_x[row_x + k + 1]),
+                         float(data_x[row_x + k + 2]),
+                         float(data_x[row_x + k + 3]));
+            }
+            if (do_rot) {
+                v = hadamard256_vec4(v, tid);
+            }
+            if (idx4 < K4) {
+                data_d_u32[row_d + idx4] = pack_i8x4(v, inv_s);
+            }
+        }
+    }
+
+    // Write packed row scale at byte offset K (+ 12 bytes zero pad for 16B alignment)
+    if (tid == 0u) {
+        data_d_u32[row_d + K4 + 0] = floatBitsToUint(scale);
+        data_d_u32[row_d + K4 + 1] = 0u;
+        data_d_u32[row_d + K4 + 2] = 0u;
+        data_d_u32[row_d + K4 + 3] = 0u;
+    }
+}

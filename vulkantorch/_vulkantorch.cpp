@@ -369,6 +369,7 @@ PYBIND11_MODULE(_vulkantorch, m) {
     m.attr("F32") = static_cast<int>(GGML_TYPE_F32);
     m.attr("F16") = static_cast<int>(GGML_TYPE_F16);
     m.attr("BF16") = static_cast<int>(GGML_TYPE_BF16);
+    m.attr("I8") = static_cast<int>(GGML_TYPE_I8);
 
     m.def("matmul", &matmul, py::arg("a"), py::arg("b"));
     m.def("bmm", &bmm, py::arg("a"), py::arg("b"));
@@ -504,6 +505,31 @@ PYBIND11_MODULE(_vulkantorch, m) {
           py::arg("gate_target"), py::arg("prefix_len") = 0);
     m.def("rms_norm_nchw", &rms_norm_nchw, py::arg("x"), py::arg("gamma"),
           py::arg("eps") = 1e-12f, py::arg("silu") = false);
+    m.def("quantize_row_i8", &quantize_row_i8, py::arg("x"), py::arg("rot_size") = 0,
+          "Dynamic per-row symmetric INT8 quantize (rot_size=256 enables ConvRot Regular-Hadamard-256). "
+          "Returns packed I8 [..., N, K+16] with fp32 row scale at offset K.");
+    m.def(
+        "int8_gemm",
+        [](const Tensor& x_q, const Tensor& w_q, const Tensor& w_scale,
+           py::object x_scale_obj, py::object bias_obj, bool out_f16) {
+            const Tensor* xs = x_scale_obj.is_none() ? nullptr : &x_scale_obj.cast<const Tensor&>();
+            const Tensor* b  = bias_obj.is_none()    ? nullptr : &bias_obj.cast<const Tensor&>();
+            return mul_mat_i8(w_q, x_q, w_scale, xs, b, out_f16);
+        },
+        py::arg("x_q"), py::arg("w_q"), py::arg("w_scale"),
+        py::arg("x_scale") = py::none(), py::arg("bias") = py::none(),
+        py::arg("out_f16") = false,
+        "Native SINT8 x SINT8 -> SINT32 Cooperative Matrix GEMM with fused scale & optional bias.");
+    m.def(
+        "int8_linear",
+        [](const Tensor& x, const Tensor& w_q, const Tensor& w_scale,
+           py::object bias_obj, int rot_size, bool out_f16) {
+            const Tensor* b = bias_obj.is_none() ? nullptr : &bias_obj.cast<const Tensor&>();
+            return int8_linear(x, w_q, w_scale, b, rot_size, out_f16);
+        },
+        py::arg("x"), py::arg("w_q"), py::arg("w_scale"),
+        py::arg("bias") = py::none(), py::arg("rot_size") = 0, py::arg("out_f16") = false,
+        "Fused W8A8 INT8 linear: quantize_row_i8(x, rot_size) -> int8_gemm.");
     m.def("fft_r2c_2d", &fft_r2c_2d, py::arg("a"),
           "2D real FFT (ortho rfft2): PT [C,H,W] -> PT [2C,Wf,H] block [Re|Im]");
     m.def("fft_c2r_2d", &fft_c2r_2d, py::arg("a"),

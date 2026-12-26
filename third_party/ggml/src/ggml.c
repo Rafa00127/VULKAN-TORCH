@@ -1096,9 +1096,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ADALN_MOD",
     "GATED_RESIDUAL",
     "RMS_NORM_NCHW",
+    "QUANTIZE_ROW_I8",
+    "MUL_MAT_I8",
 };
 
-static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1224,9 +1226,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "adaln_mod(x, sp, st)",
     "gated_residual(x, y, gp, gt)",
     "rms_norm_nchw(x, g)",
+    "quantize_row_i8(x)",
+    "mul_mat_i8(w, x, ws, xs)",
 };
 
-static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4897,6 +4901,89 @@ struct ggml_tensor * ggml_rms_norm_nchw(
     result->op     = GGML_OP_RMS_NORM_NCHW;
     result->src[0] = x;
     result->src[1] = gamma;
+
+    return result;
+}
+
+// ggml_quantize_row_i8
+
+struct ggml_tensor * ggml_quantize_row_i8(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        int32_t               rot_size) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16);
+    GGML_ASSERT(x->ne[0] % 16 == 0);
+    GGML_ASSERT(rot_size == 0 || (rot_size == 256 && x->ne[0] % 256 == 0));
+
+    int64_t ne[GGML_MAX_DIMS] = { x->ne[0] + 16, x->ne[1], x->ne[2], x->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I8, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (quantize_row_i8)", x->name);
+
+    ggml_set_op_params(result, &rot_size, sizeof(rot_size));
+
+    result->op     = GGML_OP_QUANTIZE_ROW_I8;
+    result->src[0] = x;
+
+    return result;
+}
+
+// ggml_mul_mat_i8
+
+struct ggml_tensor * ggml_mul_mat_i8(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w_q,
+        struct ggml_tensor  * x_q,
+        struct ggml_tensor  * w_scale,
+        struct ggml_tensor  * x_scale,
+        struct ggml_tensor  * bias,
+        bool                  out_f16) {
+    GGML_ASSERT(ggml_is_contiguous(w_q));
+    GGML_ASSERT(ggml_is_contiguous(x_q));
+    GGML_ASSERT(ggml_is_contiguous(w_scale));
+    GGML_ASSERT(w_q->type == GGML_TYPE_I8 && x_q->type == GGML_TYPE_I8);
+    GGML_ASSERT(w_scale->type == GGML_TYPE_F32);
+    const int64_t K = w_q->ne[0];
+    const int64_t M = w_q->ne[1];
+    const int64_t N = x_q->ne[1];
+    GGML_ASSERT(K % 4 == 0);
+    const bool packed_x = (x_scale == NULL);
+    if (packed_x) {
+        GGML_ASSERT(x_q->ne[0] == K + 16);
+    } else {
+        GGML_ASSERT(x_q->ne[0] == K);
+        GGML_ASSERT(ggml_is_contiguous(x_scale));
+        GGML_ASSERT(x_scale->type == GGML_TYPE_F32);
+    }
+    GGML_ASSERT(w_scale->ne[0] == M || ggml_nelements(w_scale) == 1);
+    if (bias != NULL) {
+        GGML_ASSERT(ggml_is_contiguous(bias));
+        GGML_ASSERT(bias->type == GGML_TYPE_F32);
+        GGML_ASSERT(bias->ne[0] == M);
+    }
+
+    int64_t ne[GGML_MAX_DIMS] = { M, N, x_q->ne[2], x_q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, out_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (mul_mat_i8)", w_q->name);
+
+    uint32_t flags = 0;
+    if (bias != NULL)                     flags |= 1u;
+    if (packed_x)                         flags |= 2u;
+    if (ggml_nelements(w_scale) == 1)     flags |= 4u;
+    if (!packed_x && ggml_nelements(x_scale) == 1) flags |= 8u;
+    ggml_set_op_params(result, &flags, sizeof(flags));
+
+    result->op     = GGML_OP_MUL_MAT_I8;
+    result->src[0] = w_q;
+    result->src[1] = x_q;
+    result->src[2] = w_scale;
+    int next_src = 3;
+    if (!packed_x) {
+        result->src[next_src++] = x_scale;
+    }
+    if (bias != NULL) {
+        result->src[next_src++] = bias;
+    }
 
     return result;
 }

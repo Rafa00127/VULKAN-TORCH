@@ -1015,6 +1015,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_gated_residual_f32;
     vk_pipeline pipeline_rms_norm_nchw_f32;
     vk_pipeline pipeline_moe_group_topk_f32;
+    vk_pipeline pipeline_quantize_row_i8_f32;
+    vk_pipeline pipeline_quantize_row_i8_f16;
+    // [out_f16][tile_variant]: 0=128x128_k64, 1=64x128_k64, 2=128x64_k128, 3=64x64_k64
+    vk_pipeline pipeline_mul_mm_i8_cm1[2][4];
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
     vk_pipeline pipeline_rwkv_wkv7_f32;
@@ -1824,6 +1828,30 @@ struct vk_op_moe_group_topk_push_constants {
     uint32_t n_group;
     uint32_t topk_group;
     uint32_t group_topk_n;
+};
+
+struct vk_op_quantize_row_i8_push_constants {
+    uint32_t nrows;
+    uint32_t K;
+    uint32_t stride_d_u32;
+    uint32_t rot_size;
+};
+
+struct vk_op_mul_mat_i8_push_constants {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t stride_a;
+    uint32_t stride_b;
+    uint32_t stride_d;
+    uint32_t batch_stride_a;
+    uint32_t batch_stride_b;
+    uint32_t batch_stride_d;
+    uint32_t ne02;
+    uint32_t ne12;
+    uint32_t broadcast2;
+    uint32_t broadcast3;
+    uint32_t flags;
 };
 
 struct vk_op_fft_push_constants {
@@ -5944,6 +5972,38 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_gated_residual_f32, "gated_residual_f32", gated_residual_f32_len, gated_residual_f32_data, "main", 5, sizeof(vk_op_gated_residual_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_nchw_f32, "rms_norm_nchw_f32", rms_norm_nchw_f32_len, rms_norm_nchw_f32_data, "main", 3, sizeof(vk_op_rms_norm_nchw_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_moe_group_topk_f32, "moe_group_topk_f32", moe_group_topk_f32_len, moe_group_topk_f32_data, "main", 2, sizeof(vk_op_moe_group_topk_push_constants), {64, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_quantize_row_i8_f32, "quantize_row_i8_f32", quantize_row_i8_f32_len, quantize_row_i8_f32_data, "main", 2, sizeof(vk_op_quantize_row_i8_push_constants), {1, 1, 1}, {}, 1);
+    if (device->fp16) {
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_row_i8_f16, "quantize_row_i8_f16", quantize_row_i8_f16_len, quantize_row_i8_f16_data, "main", 2, sizeof(vk_op_quantize_row_i8_push_constants), {1, 1, 1}, {}, 1);
+    }
+    if (device->coopmat_int_support &&
+        device->coopmat_int_m == 16 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16) {
+        const uint32_t warp = device->subgroup_size;
+        const bool can_w32  = (warp == 32) || (device->subgroup_size_control && device->subgroup_min_size <= 32);
+        const uint32_t wsz  = can_w32 ? 32u : warp;
+        struct i8_tile_cfg { const char * tag; uint32_t warps, bm, bn, bk, wm, wn, gm, pad_v4, db; };
+        const i8_tile_cfg cfgs[4] = {
+            { "128x128_k64",  4, 128, 128,  64, 64, 64, 1, 1, 0 },
+            { "64x128_k64",   4,  64, 128,  64, 32, 64, 1, 1, 0 },
+            { "128x64_k128",  4, 128,  64, 128, 64, 32, 1, 1, 0 },
+            { "64x64_k64",    4,  64,  64,  64, 32, 32, 1, 1, 0 },
+        };
+        for (int ti = 0; ti < 4; ++ti) {
+            const auto & c = cfgs[ti];
+            const uint32_t bs = c.warps * wsz;
+            std::vector<uint32_t> spec = { bs, c.bm, c.bn, c.bk, c.wm, c.wn, 16u, 16u, 16u, wsz, c.gm, c.pad_v4, c.db };
+            std::string n32 = std::string("mul_mm_i8_f32_cm1_") + c.tag;
+            ggml_vk_create_pipeline2(device, device->pipeline_mul_mm_i8_cm1[0][ti], n32,
+                                     mul_mm_i8_f32_cm1_len, mul_mm_i8_f32_cm1_data, "main",
+                                     6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, spec, 1, true, true, wsz);
+            if (device->fp16) {
+                std::string n16 = std::string("mul_mm_i8_f16_cm1_") + c.tag;
+                ggml_vk_create_pipeline2(device, device->pipeline_mul_mm_i8_cm1[1][ti], n16,
+                                         mul_mm_i8_f16_cm1_len, mul_mm_i8_f16_cm1_data, "main",
+                                         6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, spec, 1, true, true, wsz);
+            }
+        }
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_pool2d_f32, "pool2d_f32", pool2d_f32_len, pool2d_f32_data, "main", 2, sizeof(vk_op_pool2d_push_constants), {512, 1, 1}, {}, 1);
 
@@ -11606,6 +11666,14 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return ctx->device->pipeline_moe_group_topk_f32;
         }
         return nullptr;
+    case GGML_OP_QUANTIZE_ROW_I8:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I8) {
+            return ctx->device->pipeline_quantize_row_i8_f32;
+        }
+        if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_I8 && ctx->device->fp16) {
+            return ctx->device->pipeline_quantize_row_i8_f16;
+        }
+        return nullptr;
     case GGML_OP_POOL_2D:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_pool2d_f32;
@@ -12089,6 +12157,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_RMS_NORM_GATED:
     case GGML_OP_RMS_NORM_ROPE_PE:
     case GGML_OP_ADALN_MOD:
+    case GGML_OP_QUANTIZE_ROW_I8:
         {
             const uint32_t nrows = static_cast<uint32_t>(ggml_nelements(dst) / dst->ne[0]);
             if (nrows > 262144) {
@@ -14506,6 +14575,90 @@ static void ggml_vk_moe_group_topk(ggml_backend_vk_context * ctx, vk_context& su
     ggml_vk_op_f32<vk_op_moe_group_topk_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_MOE_GROUP_TOPK, std::move(p));
 }
 
+static void ggml_vk_quantize_row_i8(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    vk_op_quantize_row_i8_push_constants p{};
+    p.nrows        = static_cast<uint32_t>(ggml_nelements(src0) / src0->ne[0]);
+    p.K            = static_cast<uint32_t>(src0->ne[0]);
+    p.stride_d_u32 = static_cast<uint32_t>(dst->ne[0] / 4);
+    p.rot_size     = static_cast<uint32_t>(dst->op_params[0]);
+    ggml_vk_op_f32<vk_op_quantize_row_i8_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_QUANTIZE_ROW_I8, std::move(p));
+}
+
+static void ggml_vk_mul_mat_i8(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * w_q     = dst->src[0];
+    const ggml_tensor * x_q     = dst->src[1];
+    const ggml_tensor * w_scale = dst->src[2];
+    const uint32_t flags        = static_cast<uint32_t>(dst->op_params[0]);
+    const bool has_bias         = (flags & 1u) != 0u;
+    const bool packed_x         = (flags & 2u) != 0u;
+
+    int next_src = 3;
+    const ggml_tensor * x_scale = (!packed_x) ? dst->src[next_src++] : nullptr;
+    const ggml_tensor * bias    = has_bias    ? dst->src[next_src++] : nullptr;
+
+    const uint32_t K = static_cast<uint32_t>(w_q->ne[0]);
+    const uint32_t M = static_cast<uint32_t>(w_q->ne[1]);
+    const uint32_t N = static_cast<uint32_t>(x_q->ne[1]);
+    const uint32_t ne02 = static_cast<uint32_t>(w_q->ne[2]);
+    const uint32_t ne03 = static_cast<uint32_t>(w_q->ne[3]);
+    const uint32_t ne12 = static_cast<uint32_t>(x_q->ne[2]);
+    const uint32_t ne13 = static_cast<uint32_t>(x_q->ne[3]);
+    const uint32_t num_batches = ne12 * ne13;
+
+    const int out_idx = (dst->type == GGML_TYPE_F16) ? 1 : 0;
+    int ti = 1;
+    if (M < 64 || N < 64) {
+        ti = 3; // 64x64_k64: tiny M or N (e.g. gate logits, small decode batch)
+    } else if (N <= 1024 && M >= 128) {
+        ti = 2; // 128x64_k128: higher WG count along N + half barriers along K
+    } else {
+        ti = 1; // 64x128_k64: best overall RDNA3 wave32 occupancy (15.4KB LDS, 95-102+ TOPS)
+    }
+    if (const char * env_tile = getenv("VT_VK_I8_TILE")) {
+        if (strcmp(env_tile, "128x128") == 0)     ti = 0;
+        else if (strcmp(env_tile, "64x128") == 0) ti = 1;
+        else if (strcmp(env_tile, "128x64") == 0) ti = 2;
+        else if (strcmp(env_tile, "64x64") == 0)  ti = 3;
+    }
+
+    static const uint32_t tile_bm[4] = { 128,  64, 128, 64 };
+    static const uint32_t tile_bn[4] = { 128, 128,  64, 64 };
+    vk_pipeline pipeline = ctx->device->pipeline_mul_mm_i8_cm1[out_idx][ti];
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_subbuffer a_buf    = ggml_vk_tensor_subbuffer(ctx, w_q);
+    vk_subbuffer b_buf    = ggml_vk_tensor_subbuffer(ctx, x_q);
+    vk_subbuffer d_buf    = ggml_vk_tensor_subbuffer(ctx, dst);
+    vk_subbuffer ws_buf   = ggml_vk_tensor_subbuffer(ctx, w_scale);
+    vk_subbuffer xs_buf   = x_scale ? ggml_vk_tensor_subbuffer(ctx, x_scale) : ws_buf;
+    vk_subbuffer bias_buf = bias    ? ggml_vk_tensor_subbuffer(ctx, bias)    : ws_buf;
+
+    const size_t d_elem_sz = ggml_type_size(dst->type);
+    vk_op_mul_mat_i8_push_constants pc{};
+    pc.M              = M;
+    pc.N              = N;
+    pc.K              = K;
+    pc.stride_a       = static_cast<uint32_t>(w_q->nb[1]);
+    pc.stride_b       = static_cast<uint32_t>(x_q->nb[1]);
+    pc.stride_d       = static_cast<uint32_t>(dst->nb[1] / d_elem_sz);
+    pc.batch_stride_a = static_cast<uint32_t>(w_q->nb[2]);
+    pc.batch_stride_b = static_cast<uint32_t>(x_q->nb[2]);
+    pc.batch_stride_d = static_cast<uint32_t>(dst->nb[2] / d_elem_sz);
+    pc.ne02           = ne02;
+    pc.ne12           = ne12;
+    pc.broadcast2     = ne12 / ne02;
+    pc.broadcast3     = ne13 / ne03;
+    pc.flags          = flags;
+
+    const uint32_t blocks_m = CEIL_DIV(M, tile_bm[ti]);
+    const uint32_t blocks_n = CEIL_DIV(N, tile_bn[ti]);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                              { a_buf, b_buf, d_buf, ws_buf, xs_buf, bias_buf },
+                              pc, { blocks_m, blocks_n, num_batches });
+}
+
 static void ggml_vk_pool_2d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     uint32_t op = static_cast<uint32_t>(dst->op_params[0]);
     const int32_t k1 = dst->op_params[1];
@@ -16272,6 +16425,14 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
     case GGML_OP_MOE_GROUP_TOPK:
         ggml_vk_moe_group_topk(ctx, compute_ctx, src0, node);
+
+        break;
+    case GGML_OP_QUANTIZE_ROW_I8:
+        ggml_vk_quantize_row_i8(ctx, compute_ctx, src0, node);
+
+        break;
+    case GGML_OP_MUL_MAT_I8:
+        ggml_vk_mul_mat_i8(ctx, compute_ctx, node);
 
         break;
     case GGML_OP_FFT_R2C:
@@ -19605,6 +19766,25 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return op->src[0]->type == GGML_TYPE_F32 &&
                    op->type == GGML_TYPE_I32 &&
                    ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_QUANTIZE_ROW_I8:
+            return (op->src[0]->type == GGML_TYPE_F32 ||
+                    (op->src[0]->type == GGML_TYPE_F16 && device->fp16)) &&
+                   op->type == GGML_TYPE_I8 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_MUL_MAT_I8:
+            return device->coopmat_int_support &&
+                   device->coopmat_int_m == 16 &&
+                   device->coopmat_int_n == 16 &&
+                   device->coopmat_int_k == 16 &&
+                   op->src[0]->type == GGML_TYPE_I8 &&
+                   op->src[1]->type == GGML_TYPE_I8 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && device->fp16)) &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
                    ggml_is_contiguous(op);
         case GGML_OP_FFT_R2C:
         case GGML_OP_FFT_C2R:

@@ -1040,6 +1040,10 @@ void process_shaders() {
     string_to_spv("gated_residual_f32", "gated_residual.comp", {});
     string_to_spv("rms_norm_nchw_f32", "rms_norm_nchw.comp", {});
     string_to_spv("moe_group_topk_f32", "moe_group_topk.comp", {});
+    string_to_spv("quantize_row_i8_f32", "quantize_row_i8.comp", {});
+    string_to_spv("quantize_row_i8_f16", "quantize_row_i8.comp", {{"X_F16", "1"}});
+    string_to_spv("mul_mm_i8_f32", "mul_mm_i8_cm1.comp", {}, true, true);
+    string_to_spv("mul_mm_i8_f16", "mul_mm_i8_cm1.comp", {{"D_F16", "1"}}, true, true);
 
     string_to_spv("pool2d_f32", "pool2d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 

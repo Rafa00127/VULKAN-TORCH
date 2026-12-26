@@ -735,6 +735,31 @@ Tensor rms_norm_nchw(const Tensor& x, const Tensor& gamma, float eps, bool silu)
     return Tensor(r, &g);
 }
 
+Tensor quantize_row_i8(const Tensor& x, int rot_size) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_quantize_row_i8(g.ctx(), x.raw(), rot_size);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor mul_mat_i8(const Tensor& w_q, const Tensor& x_q, const Tensor& w_scale,
+                  const Tensor* x_scale, const Tensor* bias, bool out_f16) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_mul_mat_i8(
+        g.ctx(), w_q.raw(), x_q.raw(), w_scale.raw(),
+        x_scale ? x_scale->raw() : nullptr,
+        bias ? bias->raw() : nullptr,
+        out_f16);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor int8_linear(const Tensor& x, const Tensor& w_q, const Tensor& w_scale,
+                   const Tensor* bias, int rot_size, bool out_f16) {
+    Tensor x_packed = quantize_row_i8(x, rot_size);
+    return mul_mat_i8(w_q, x_packed, w_scale, nullptr, bias, out_f16);
+}
+
 Tensor fft_r2c_2d(const Tensor& a) {
     Graph& g = cur();
     ggml_tensor* r = ggml_fft_r2c_2d(g.ctx(), a.raw());

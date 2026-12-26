@@ -19,7 +19,7 @@ import numpy as np
 import vulkantorch._vulkantorch as _C
 
 __all__ = [
-    "F32", "F16", "BF16", "I32",
+    "F32", "F16", "BF16", "I8", "I32",
     "default_runtime", "set_default_device", "default_device",
     "tensor", "zeros", "ones", "full", "eye", "empty", "rand", "randn",
     "from_numpy", "as_tensor", "to_numpy",
@@ -30,33 +30,32 @@ __all__ = [
 # dtype
 # ---------------------------------------------------------------------------
 
-# ggml_type values (third_party/ggml/include/ggml.h): F32 = 0, F16 = 1, I32 = 26.
-# Only these three are exposed -- the Vulkan backend has no op path for I8 (24),
-# I16 (25), I64 (27) or F64 (28), so they could be allocated as raw bytes but
-# nothing could ever compute on them.
+# ggml_type values (third_party/ggml/include/ggml.h): F32 = 0, F16 = 1, I8 = 24, I32 = 26.
+# I8 is exposed for native W8A8 INT8 Cooperative Matrix GEMM (vt.int8_gemm / vt.int8_linear).
 F32 = _C.F32
 F16 = _C.F16
 BF16 = _C.BF16
+I8 = _C.I8
 I32 = 26
 
 _NP_OF = {
     F32: np.dtype(np.float32),
     F16: np.dtype(np.float16),
+    I8: np.dtype(np.int8),
     I32: np.dtype(np.int32),
 }
 
 _INT_DATA = (
     "integer data has no default dtype: torch would infer int64 here, and this "
-    "library has no I64 path on Vulkan. Pass dtype=vt.I32 explicitly (or "
-    "dtype='float32' if you meant values, not indices)."
+    "library has no I64 path on Vulkan. Pass dtype=vt.I32 or dtype=vt.I8 explicitly "
+    "(or dtype='float32' if you meant values, not indices)."
 )
 
 
 def _bad_dtype(dtype):
     return (
-        f"unsupported dtype {dtype!r}: only float32, float16 and int32 exist here. "
-        "The Vulkan backend has no op path for I8/I16/I64/F64, so those are not "
-        "exposed."
+        f"unsupported dtype {dtype!r}: only float32, float16, int8 and int32 exist here. "
+        "The Vulkan backend has no op path for I16/I64/F64, so those are not exposed."
     )
 
 

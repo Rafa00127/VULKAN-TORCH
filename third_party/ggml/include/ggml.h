@@ -606,6 +606,10 @@ extern "C" {
         GGML_OP_GATED_RESIDUAL,
         GGML_OP_RMS_NORM_NCHW,
 
+        // Native W8A8 INT8 Cooperative Matrix GEMM & dynamic per-row quantize (+ optional ConvRot H256)
+        GGML_OP_QUANTIZE_ROW_I8,
+        GGML_OP_MUL_MAT_I8,
+
         GGML_OP_COUNT,
     };
 
@@ -2317,6 +2321,30 @@ extern "C" {
             struct ggml_tensor  * gamma,
             float                 eps,
             bool                  silu);
+
+    // Dynamic per-row symmetric INT8 quantization (with optional ConvRot Regular-Hadamard-256).
+    // x: F32 or F16, ne=[K, N, ...], K % 16 == 0 (K % 256 == 0 if rot_size == 256).
+    // Returns I8 ne=[K+16, N, ...]: bytes [0..K-1] int8 codes, [K..K+3] fp32 row scale.
+    GGML_API struct ggml_tensor * ggml_quantize_row_i8(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            int32_t               rot_size);
+
+    // Native SINT8 x SINT8 -> SINT32 Cooperative Matrix GEMM with fused scale & optional bias epilogue.
+    // w_q:     I8  ne=[K, M, ne02, ne03] (PT [M, K])
+    // x_q:     I8  ne=[K or K+16, N, ne12, ne13] (PT [N, K] or packed [N, K+16] from ggml_quantize_row_i8)
+    // w_scale: F32 ne=[M] or ne=[1]
+    // x_scale: F32 ne=[N, ...] or ne=[1], or NULL if x_q is packed (ne0 == K + 16)
+    // bias:    F32 ne=[M] or NULL
+    // Returns F32 or F16 ne=[M, N, ne12, ne13] (PT [..., N, M]).
+    GGML_API struct ggml_tensor * ggml_mul_mat_i8(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w_q,
+            struct ggml_tensor  * x_q,
+            struct ggml_tensor  * w_scale,
+            struct ggml_tensor  * x_scale,
+            struct ggml_tensor  * bias,
+            bool                  out_f16);
 
     // a: [OC*IC, KD, KH, KW]
     // b: [N*IC, ID, IH, IW]
