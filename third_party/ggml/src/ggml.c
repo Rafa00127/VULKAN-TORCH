@@ -4775,7 +4775,7 @@ struct ggml_tensor * ggml_rms_norm_rope_pe(
         float                 eps,
         bool                  transpose_nh,
         bool                  out_f16) {
-    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous_2(x));
     GGML_ASSERT(ggml_is_contiguous(weight));
     GGML_ASSERT(ggml_is_contiguous(pe));
     GGML_ASSERT(x->type == GGML_TYPE_F32);

@@ -37,6 +37,8 @@ public:
     Tensor tensor(const std::string& name);  // copy into Memory(device)
     // Load tensor converting BF16/F16/F32 to target_type (GGML_TYPE_F32 or GGML_TYPE_F16) on host.
     Tensor tensor_as(const std::string& name, ggml_type target_type);
+    // Concatenate multiple 2D tensors with identical type & inner dim along outer dim (row-major).
+    Tensor concat_rows(const std::vector<std::string>& names);
 
 private:
     ggml_tensor* find(const std::string& name) const;

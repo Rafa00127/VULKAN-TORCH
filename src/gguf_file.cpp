@@ -182,4 +182,53 @@ Tensor GgufFile::tensor_as(const std::string& name, ggml_type target_type) {
     return out;
 }
 
+Tensor GgufFile::concat_rows(const std::vector<std::string>& names) {
+    if (names.empty()) throw std::runtime_error("GgufFile::concat_rows: empty list");
+    ggml_tensor* first = find(names[0]);
+    if (first == nullptr) throw std::runtime_error("GgufFile::concat_rows: no tensor " + names[0]);
+    const ggml_type type = first->type;
+    const int64_t ne0 = first->ne[0];
+    int64_t total_rows = 0;
+    size_t total_bytes = 0;
+    for (const auto& name : names) {
+        ggml_tensor* t = find(name);
+        if (t == nullptr) throw std::runtime_error("GgufFile::concat_rows: no tensor " + name);
+        if (t->type != type || t->ne[0] != ne0 || ggml_n_dims(t) != 2) {
+            throw std::runtime_error("GgufFile::concat_rows: shape/type mismatch at " + name);
+        }
+        total_rows += t->ne[1];
+        total_bytes += ggml_nbytes(t);
+    }
+
+    const size_t need = total_bytes + 16;
+    if (mems_.empty() || mems_.back()->remaining() < need) {
+        mems_.push_back(std::make_shared<Memory>(dev_, std::max(arena_cap_, need)));
+    }
+    Tensor out = mems_.back()->tensor({total_rows, ne0}, type, nullptr, 0);
+
+    std::ifstream in(std::filesystem::u8path(path_), std::ios::binary);
+    if (!in) throw std::runtime_error("GgufFile::concat_rows: cannot reopen " + path_);
+
+    constexpr size_t CHUNK = 1u << 20;
+    std::vector<char> buf(std::min(CHUNK, total_bytes));
+    size_t dst_off = 0;
+    for (const auto& name : names) {
+        ggml_tensor* t = find(name);
+        const size_t bytes = ggml_nbytes(t);
+        const int64_t id = gguf_find_tensor(gguf_, name.c_str());
+        const size_t offset = data_offset_ + gguf_get_tensor_offset(gguf_, id);
+        in.seekg(static_cast<std::streamoff>(offset));
+        for (size_t off = 0; off < bytes; off += buf.size()) {
+            const size_t n = std::min(buf.size(), bytes - off);
+            in.read(buf.data(), static_cast<std::streamsize>(n));
+            if (static_cast<size_t>(in.gcount()) != n) {
+                throw std::runtime_error("GgufFile::concat_rows: short read for " + name);
+            }
+            ggml_backend_tensor_set(out.raw(), buf.data(), dst_off + off, n);
+        }
+        dst_off += bytes;
+    }
+    return out;
+}
+
 }  // namespace vt

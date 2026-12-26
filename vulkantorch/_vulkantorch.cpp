@@ -358,7 +358,13 @@ PYBIND11_MODULE(_vulkantorch, m) {
                  py::gil_scoped_release release;
                  return f.tensor_as(name, target);
              },
-             py::arg("name"), py::arg("dtype") = py::none());
+             py::arg("name"), py::arg("dtype") = py::none())
+        .def("concat_rows",
+             [](GgufFile& f, const std::vector<std::string>& names) {
+                 py::gil_scoped_release release;
+                 return f.concat_rows(names);
+             },
+             py::arg("names"));
 
     m.attr("F32") = static_cast<int>(GGML_TYPE_F32);
     m.attr("F16") = static_cast<int>(GGML_TYPE_F16);

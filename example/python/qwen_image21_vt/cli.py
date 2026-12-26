@@ -44,6 +44,14 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=42, help="Random seed")
     p.add_argument("--fa-f16acc", action="store_true", help="Use FP16 accumulation in DiT FlashAttention (~5% faster)")
     p.add_argument("--keep-te", action="store_true", help="Keep Qwen3-VL resident in VRAM alongside DiT")
+    p.add_argument("--cache", choices=["none", "taylor", "fbcache", "fbtaylor"], default="none",
+                   help="Step caching acceleration: none (exact), taylor (TaylorSeer), fbcache (First-Block Cache), fbtaylor (FBCache + Taylor residual forecast)")
+    p.add_argument("--cache-interval", type=int, default=2,
+                   help="TaylorSeer full-step interval (2=~1.8x, 3=~2.2x) or FBCache max consecutive skips")
+    p.add_argument("--cache-order", type=int, default=2, choices=[1, 2],
+                   help="TaylorSeer extrapolation order (1=linear, 2=quadratic, default 2)")
+    p.add_argument("--cache-thresh", type=float, default=0.10,
+                   help="FBCache relative L1 residual threshold (default 0.10)")
     p.add_argument("--out", required=True, help="Output PNG/JPG path")
     args = p.parse_args(argv)
 
@@ -78,6 +86,10 @@ def main(argv=None):
         cfg=args.cfg,
         seed=args.seed,
         shift=args.shift,
+        cache_mode=args.cache,
+        cache_interval=args.cache_interval,
+        cache_order=args.cache_order,
+        cache_thresh=args.cache_thresh,
         progress_cb=on_step,
     )
 
@@ -93,7 +105,8 @@ def main(argv=None):
         f"te={timings['text_encode_s']:.2f}s "
         f"dit_load={timings['dit_load_s']:.2f}s "
         f"prefix={timings['dit_prefix_s']:.2f}s "
-        f"sample={timings['dit_sample_s']:.2f}s ({timings['dit_ms_per_step']:.0f} ms/step) "
+        f"sample={timings['dit_sample_s']:.2f}s ({timings['dit_ms_per_step']:.0f} ms/step, "
+        f"full={timings.get('full_steps', args.steps)} cached={timings.get('cached_steps', 0)}) "
         f"vae_dec={timings['vae_decode_s']:.2f}s"
     )
 

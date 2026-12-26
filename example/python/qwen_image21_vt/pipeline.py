@@ -147,6 +147,12 @@ class QwenImage21Pipeline:
         cfg: float = 1.0,
         seed: int = 42,
         shift: float = 0.69,
+        cache_mode: str = "none",
+        cache_interval: int = 2,
+        cache_order: int = 2,
+        cache_warmup: int = 3,
+        cache_tail: int = 2,
+        cache_thresh: float = 0.10,
         progress_cb: Optional[Callable[[int, int, float], None]] = None,
     ) -> Tuple[Image.Image, dict]:
         """Run full Qwen-Image 2.1 generation or image editing.
@@ -209,10 +215,12 @@ class QwenImage21Pipeline:
         timings["dit_load_s"] = time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        pos_sess = dit.prepare_session(pos_ctx, ref_latents, pos_slots, lh, lw)
+        use_fbcache = cache_mode in ("fbcache", "fbtaylor")
+        use_fb_taylor = (cache_mode == "fbtaylor")
+        pos_sess = dit.prepare_session(pos_ctx, ref_latents, pos_slots, lh, lw, enable_fbcache=use_fbcache)
         neg_sess = None
         if abs(cfg - 1.0) > 1e-6:
-            neg_sess = dit.prepare_session(neg_ctx, ref_latents, neg_slots, lh, lw)
+            neg_sess = dit.prepare_session(neg_ctx, ref_latents, neg_slots, lh, lw, enable_fbcache=use_fbcache)
         timings["dit_prefix_s"] = time.perf_counter() - t0
 
         # Initial Gaussian noise in [1, 64, lh, lw]
@@ -220,21 +228,70 @@ class QwenImage21Pipeline:
         x = rng.standard_normal((1, 64, lh, lw)).astype(np.float32)
 
         sigmas = simple_flux_sigmas(steps, shift=shift)
+
+        # TaylorSeer history of (sigma, v) for Newton divided-difference velocity forecasting
+        taylor_hist: List[Tuple[float, np.ndarray]] = []
+        last_full_idx = -999
+        full_steps_run = 0
+        cached_steps_run = 0
+
+        # FBCache / FBTaylor state per session (pos / neg)
+        fb_pos = {"prev_r0": None, "tail_resid": None, "tail_sigma": 0.0, "prev_tail_resid": None, "prev_tail_sigma": 0.0, "accum": 0.0, "skips": 0}
+        fb_neg = {"prev_r0": None, "tail_resid": None, "tail_sigma": 0.0, "prev_tail_resid": None, "prev_tail_sigma": 0.0, "accum": 0.0, "skips": 0}
+
+        def eval_velocity(sess, fb_state, x_cur, sigma_cur, allow_skip: bool) -> Tuple[np.ndarray, bool]:
+            if not use_fbcache:
+                return dit.predict_step(sess, x_cur, sigma_cur), False
+            return dit.predict_step_fbcache(
+                sess, x_cur, sigma_cur, fb_state,
+                allow_skip=allow_skip, thresh=cache_thresh, max_skip=max(1, cache_interval),
+                use_taylor=use_fb_taylor,
+            )
+
         t_samp0 = time.perf_counter()
         for i in range(steps):
             ts0 = time.perf_counter()
             sigma = float(sigmas[i])
             sigma_next = float(sigmas[i + 1])
-            v = dit.predict_step(pos_sess, x, sigma)
-            if neg_sess is not None:
-                v_neg = dit.predict_step(neg_sess, x, sigma)
-                v = v_neg + cfg * (v - v_neg)
+            in_middle = (i >= cache_warmup) and (i < steps - cache_tail)
+
+            if cache_mode == "taylor" and in_middle and (i - last_full_idx) < max(1, cache_interval) and len(taylor_hist) >= 2:
+                # TaylorSeer 1st/2nd-order Newton finite-difference forecast of velocity v(sigma)
+                s_last, v_last = taylor_hist[-1]
+                s_prev, v_prev = taylor_hist[-2]
+                ds = sigma - s_last
+                dv1 = (v_last - v_prev) / (s_last - s_prev)
+                if cache_order >= 2 and len(taylor_hist) >= 3:
+                    s_pp, v_pp = taylor_hist[-3]
+                    dv1_prev = (v_prev - v_pp) / (s_prev - s_pp)
+                    dv2 = 2.0 * (dv1 - dv1_prev) / (s_last - s_pp)
+                    v = v_last + ds * dv1 + 0.5 * (ds * ds) * dv2
+                else:
+                    v = v_last + ds * dv1
+                cached_steps_run += 1
+            else:
+                v, skipped = eval_velocity(pos_sess, fb_pos, x, sigma, allow_skip=in_middle)
+                if neg_sess is not None:
+                    v_neg, _ = eval_velocity(neg_sess, fb_neg, x, sigma, allow_skip=in_middle)
+                    v = v_neg + cfg * (v - v_neg)
+                if skipped:
+                    cached_steps_run += 1
+                else:
+                    full_steps_run += 1
+                    last_full_idx = i
+                    if cache_mode == "taylor":
+                        taylor_hist.append((sigma, v))
+                        if len(taylor_hist) > 3:
+                            taylor_hist.pop(0)
+
             # CONST Euler update: denoised = x - v * sigma; d = (x - denoised) / sigma = v
             x = x + v * (sigma_next - sigma)
             if progress_cb is not None:
                 progress_cb(i + 1, steps, time.perf_counter() - ts0)
         timings["dit_sample_s"] = time.perf_counter() - t_samp0
         timings["dit_ms_per_step"] = timings["dit_sample_s"] / max(1, steps) * 1000.0
+        timings["full_steps"] = full_steps_run
+        timings["cached_steps"] = cached_steps_run
 
         # Release prefix KV cache sessions before VAE decode
         del pos_sess, neg_sess

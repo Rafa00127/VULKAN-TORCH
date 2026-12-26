@@ -1793,6 +1793,7 @@ struct vk_op_rms_norm_rope_pe_push_constants {
     uint32_t dim;
     float eps;
     uint32_t transpose_nh;
+    uint32_t x_stride_n;
 };
 
 struct vk_op_adaln_mod_push_constants {
@@ -4272,11 +4273,20 @@ static void ggml_vk_load_shaders(vk_device& device) {
         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
             m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
             m_warptile_mmqid = m_warptile_mmqid_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
-        } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && device->driver_id != vk::DriverId::eAmdProprietary) {
-            // This is intentionally using tx_m values, slight performance increase
-            l_warptile = { 256, 128, 128, 16, subgroup_size_8, 64, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
-            l_warptile_mmq = l_warptile_mmq_int = { 256, 128, 128, 32, subgroup_size_8, 64, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
-            l_warptile_mmq_int_k = { 256, 128, 128, 32, subgroup_size_16, 64, 1, 4, 2, 1, subgroup_size_16 };
+        } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support) {
+            // RDNA3 wave64 optimal large tile: 64x128, 2 warps (WM=64, WN=64) -> <=16 KB LDS
+            // on f16acc (2 workgroups/CU) + 2x weight reuse per Q8_0 dequant (~66 TFLOPS on 7900 XTX).
+            if (device->subgroup_size == 64) {
+                l_warptile = { 128, 64, 128, 16, 64, 64, 2, tm_m, tn_m, tk_m, 64 };
+                l_warptile_mmq = { 128, 64, 128, 32, 64, 64, 2, tm_m, tn_m, tk_m, 64 };
+            } else {
+                l_warptile = { 256, 128, 128, 16, subgroup_size_8, 64, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
+                l_warptile_mmq = { 256, 128, 128, 32, subgroup_size_8, 64, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
+            }
+            if (device->driver_id != vk::DriverId::eAmdProprietary) {
+                l_warptile_mmq_int = l_warptile_mmq;
+                l_warptile_mmq_int_k = { 256, 128, 128, 32, subgroup_size_16, 64, 1, 4, 2, 1, subgroup_size_16 };
+            }
         } else if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support && device->architecture == INTEL_XE2) {
             // Xe2/Xe3 with coopmat enabled - warptile performance tuning
             l_warptile = { 512, 128, 128, 16, subgroup_size_8, 32, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
@@ -4316,11 +4326,13 @@ static void ggml_vk_load_shaders(vk_device& device) {
             }
         };
         override_tile("VT_VK_MM_TILE_L", l_warptile);
+        override_tile("VT_VK_MM_TILE_L_MMQ", l_warptile_mmq);
         override_tile("VT_VK_MM_TILE_M", m_warptile);
         override_tile("VT_VK_MM_TILE_S", s_warptile);
         // Keep the dispatch tile size (wg_denoms) in sync with the tile's BM/BN
         // when overridden, otherwise the workgroup grid does not match the shader.
         l_wg_denoms = { l_warptile[1], l_warptile[2], 1 };
+        l_mmq_wg_denoms = { l_warptile_mmq[1], l_warptile_mmq[2], 1 };
         m_wg_denoms = { m_warptile[1], m_warptile[2], 1 };
         s_wg_denoms = { s_warptile[1], s_warptile[2], 1 };
         if (getenv("VT_VK_DEBUG_SK") != nullptr) {
@@ -4702,6 +4714,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
 
         // Extra macro tiles (xl / l2) for 64-wide subgroup coopmat devices.
         if (!xl_warptile.empty() || !l2_warptile.empty()) {
+            std::vector<uint32_t> xl_warptile_mmq = xl_warptile;
+            if (!xl_warptile_mmq.empty()) { xl_warptile_mmq[3] = 32; }
 #define CREATE_MM_TILE(PIPELINE_NAME, NAMELC, F16ACC, SLOT, WG_DENOMS, WARPTILE, ALIGN, PUSHCONST, PARAMCOUNT) \
             ggml_vk_create_pipeline(device, device-> PIPELINE_NAME ->SLOT, #NAMELC #F16ACC "_" #SLOT, NAMELC ## F16ACC ## _cm1_len, NAMELC ## F16ACC ## _cm1_data, "main", PARAMCOUNT, sizeof(PUSHCONST), WG_DENOMS, WARPTILE, 1, false, true); \
             ggml_vk_create_pipeline(device, device-> PIPELINE_NAME ->a_ ## SLOT, #NAMELC #F16ACC "_aligned_" #SLOT, NAMELC ## _aligned ## F16ACC ## _cm1_len, NAMELC ## _aligned ## F16ACC ## _cm1_data, "main", PARAMCOUNT, sizeof(PUSHCONST), WG_DENOMS, WARPTILE, ALIGN, false, true);
@@ -4713,10 +4727,16 @@ static void ggml_vk_load_shaders(vk_device& device) {
                 if (device->coopmat_acc_f16_support && xl_ok_f16) {
                     CREATE_MM_TILE(pipeline_matmul_f16.f16acc, matmul_f16, _f16acc, xl, xl_wg_denoms, xl_warptile, xl_align, vk_mat_mat_push_constants, 4)
                     CREATE_MM_TILE(pipeline_matmul_f16_f32.f16acc, matmul_f16_f32, _f16acc, xl, xl_wg_denoms, xl_warptile, xl_align, vk_mat_mat_push_constants, 4)
+                    CREATE_MM_TILE(pipeline_dequant_mul_mat_mat[GGML_TYPE_Q8_0].f16acc, matmul_q8_0_f32, _f16acc, xl, xl_wg_denoms, xl_warptile_mmq, xl_align, vk_mat_mat_push_constants, 4)
+                    CREATE_MM_TILE(pipeline_dequant_mul_mat_mat[GGML_TYPE_Q4_K].f16acc, matmul_q4_k_f32, _f16acc, xl, xl_wg_denoms, xl_warptile_mmq, xl_align, vk_mat_mat_push_constants, 4)
+                    CREATE_MM_TILE(pipeline_dequant_mul_mat_mat[GGML_TYPE_Q6_K].f16acc, matmul_q6_k_f32, _f16acc, xl, xl_wg_denoms, xl_warptile_mmq, xl_align, vk_mat_mat_push_constants, 4)
                 }
                 if (device->coopmat_acc_f32_support && xl_ok_f32) {
                     CREATE_MM_TILE(pipeline_matmul_f16.f32acc, matmul_f16, , xl, xl_wg_denoms, xl_warptile, xl_align, vk_mat_mat_push_constants, 4)
                     CREATE_MM_TILE(pipeline_matmul_f16_f32.f32acc, matmul_f16_f32, , xl, xl_wg_denoms, xl_warptile, xl_align, vk_mat_mat_push_constants, 4)
+                    CREATE_MM_TILE(pipeline_dequant_mul_mat_mat[GGML_TYPE_Q8_0].f32acc, matmul_q8_0_f32, , xl, xl_wg_denoms, xl_warptile_mmq, xl_align, vk_mat_mat_push_constants, 4)
+                    CREATE_MM_TILE(pipeline_dequant_mul_mat_mat[GGML_TYPE_Q4_K].f32acc, matmul_q4_k_f32, , xl, xl_wg_denoms, xl_warptile_mmq, xl_align, vk_mat_mat_push_constants, 4)
+                    CREATE_MM_TILE(pipeline_dequant_mul_mat_mat[GGML_TYPE_Q6_K].f32acc, matmul_q6_k_f32, , xl, xl_wg_denoms, xl_warptile_mmq, xl_align, vk_mat_mat_push_constants, 4)
                 }
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
                 if (device->coopmat_bf16_support && xl_ok_f32) {
@@ -6925,12 +6945,12 @@ static vk_device ggml_vk_get_device(size_t idx) {
         // (3068x2048x2048), DiT (915x2048x6144: 37 vs 12 TF), MERT
         // (1024x1024x4096: 9.4 vs 7.1 TF) -- so the old workaround was right.
         // VT_VK_ALLOW_MM_L=1 re-enables it for A/B testing.
-        const bool allow_mm_l_amd_prop = getenv("VT_VK_ALLOW_MM_L") != nullptr;
+        const bool disable_mm_l_amd_prop = getenv("VT_VK_NO_MM_L") != nullptr;
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             switch (device->vendor_id) {
 #ifndef GGML_VULKAN_RUN_TESTS
             case VK_VENDOR_ID_AMD:
-                device->mul_mat_l[i]    = device->coopmat_support && (device->driver_id != vk::DriverId::eAmdProprietary || allow_mm_l_amd_prop);
+                device->mul_mat_l[i]    = device->coopmat_support && !disable_mm_l_amd_prop;
                 device->mul_mat_m[i]    = true;
                 device->mul_mat_s[i]    = true;
                 device->mul_mat_id_l[i] = false;
@@ -14437,6 +14457,7 @@ static void ggml_vk_rms_norm_rope_pe(ggml_backend_vk_context * ctx, vk_context& 
     p.dim          = static_cast<uint32_t>(src0->ne[0]);
     p.eps          = eps;
     p.transpose_nh = static_cast<uint32_t>(dst->op_params[1]);
+    p.x_stride_n   = static_cast<uint32_t>(src0->nb[2] / sizeof(float));
     ggml_vk_op_f32<vk_op_rms_norm_rope_pe_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_RMS_NORM_ROPE_PE, std::move(p));
 }
 
@@ -19556,7 +19577,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                    op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[2]->type == GGML_TYPE_F32 &&
                    (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && device->fp16)) &&
-                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous_2(op->src[0]) &&
                    ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]) &&
                    ggml_is_contiguous(op);

@@ -6664,7 +6664,7 @@ void ggml_compute_forward_rms_norm_rope_pe(const ggml_compute_params* params, gg
     for (int64_t row = r0; row < r1; ++row) {
         const int64_t n = row / H;
         const int64_t h = row - n * H;
-        const float* xr = xd + row * D;
+        const float* xr = (const float*)((const char*)xd + n * x->nb[2] + h * x->nb[1]);
         const float* pr = ped + n * D;
         double sum_sq = 0.0;
         for (int64_t i = 0; i < D; ++i) sum_sq += (double)xr[i] * xr[i];

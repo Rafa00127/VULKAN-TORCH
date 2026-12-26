@@ -398,6 +398,9 @@ class QwenImage21VAE:
             # Stage 1: 1152 -> 1152, up2x (t_up=True)
             x = self._decode_one_stage(x, 1, 1152, 1152, True, True, h, w)
             h *= 2; w *= 2
+            # For <=1MP (e.g. 1024x1024), fuse Stage 2 into core graph to avoid a 600 MB PCIe roundtrip!
+            if lh * lw <= 4096:
+                x = self._decode_one_stage(x, 2, 1152, 576, True, True, h, w)
             return x
 
         g = vt.Graph(self.rt)
@@ -407,21 +410,22 @@ class QwenImage21VAE:
             x2 = run_core(g, zi, lh, lw)
             g.output(x2)
         g.compute()
-        x_np = x2.numpy()  # [1, 1152, 4*lh, 4*lw]
+        x_np = x2.numpy()
         if x_np.ndim == 3:
             x_np = x_np[None]
 
-        # Stage 2 (1152 -> 576, up2x, halo=7 because 3 ResBlocks=6 + upsample conv=1)
-        x_np = self._run_strip_fn(
-            x_np,
-            lambda g, xi, sh, sw: self._decode_one_stage(xi, 2, 1152, 576, True, True, sh, sw),
-            scale=2, halo=7, max_elems=1 << 28,
-        )
+        # Stage 2 (only run separately for >1MP images where core stopped at Stage 1)
+        if lh * lw > 4096:
+            x_np = self._run_strip_fn(
+                x_np,
+                lambda g, xi, sh, sw: self._decode_one_stage(xi, 2, 1152, 576, True, True, sh, sw),
+                scale=2, halo=7, max_elems=320_000_000,
+            )
         # Stage 3 (576 -> 288, up2x, halo=7)
         x_np = self._run_strip_fn(
             x_np,
             lambda g, xi, sh, sw: self._decode_one_stage(xi, 3, 576, 288, False, True, sh, sw),
-            scale=2, halo=7, max_elems=1 << 28,
+            scale=2, halo=7, max_elems=320_000_000,
         )
         # Stage 4 (288 -> 144, no up) + Head (144 -> 4), halo=7 (3 ResBlocks=6 + head conv3x3=1)
         def run_tail(g, xi, sh, sw):
@@ -430,7 +434,7 @@ class QwenImage21VAE:
             x = _conv2d_bias(x, self.w["decoder.head.2.weight"], self.w["decoder.head.2.bias"], 1, 1)
             return x
 
-        x_np = self._run_strip_fn(x_np, run_tail, scale=1, halo=7, max_elems=1 << 28)
+        x_np = self._run_strip_fn(x_np, run_tail, scale=1, halo=7, max_elems=320_000_000)
         # NCHW -> NHWC, [-1, 1] -> [0, 1] clamped
         img = np.clip((np.transpose(x_np, (0, 2, 3, 1)) + 1.0) * 0.5, 0.0, 1.0)
         return np.ascontiguousarray(img, dtype=np.float32)

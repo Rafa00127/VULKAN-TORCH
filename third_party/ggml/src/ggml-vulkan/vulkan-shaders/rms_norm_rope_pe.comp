@@ -22,6 +22,7 @@ layout (push_constant) uniform parameter {
     uint dim;
     float eps;
     uint transpose_nh;
+    uint x_stride_n;
 } p;
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -37,7 +38,7 @@ void main() {
     const uint h = row - n * p.H;
     const uint tid = gl_LocalInvocationID.x;
     const uint half_dim = p.dim >> 1;
-    const uint x_base = row * p.dim;
+    const uint x_base = n * p.x_stride_n + h * p.dim;
 
     float sum_sq = 0.0f;
     for (uint i = tid; i < half_dim; i += 64u) {
@@ -56,7 +57,7 @@ void main() {
     }
 
     const float inv_rms = inversesqrt(sh[0] / float(p.dim) + p.eps);
-    const uint dst_base = (p.transpose_nh != 0u) ? ((h * p.N + n) * p.dim) : x_base;
+    const uint dst_base = (p.transpose_nh != 0u) ? ((h * p.N + n) * p.dim) : (row * p.dim);
     const uint pe_base = n * half_dim;
 
     for (uint i = tid; i < half_dim; i += 64u) {

@@ -110,11 +110,19 @@ def build_sequence_layout(txt_len: int, ref_shapes: List[Tuple[int, int]],
 
 
 class PrefixKVCache:
-    """Device-resident F16 Prefix KV Cache across all 32 DiT layers for one sampling run."""
+    """Device-resident F16 KV Cache across all 32 DiT layers for one sampling run.
 
-    def __init__(self, prefix_len: int, num_layers: int, num_heads: int, head_dim: int,
-                 dev: vt.Device):
+    Allocates full `[H, prefix_len + target_len, D]` F16 buffers when `zero_copy=True`,
+    so prefix K/V live in `[:, :prefix_len, :]` and each denoising step writes target K/V
+    directly into `[:, prefix_len:, :]` via `vt.cpy` with zero per-step `concat`!
+    """
+
+    def __init__(self, prefix_len: int, target_len: int, num_layers: int, num_heads: int,
+                 head_dim: int, dev: vt.Device, zero_copy: bool = True):
         self.prefix_len = prefix_len
+        self.target_len = target_len
+        self.zero_copy = zero_copy
+        self.alloc_len = (prefix_len + target_len) if zero_copy else prefix_len
         self.num_layers = num_layers
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -122,11 +130,11 @@ class PrefixKVCache:
         self.v: List[vt.Tensor] = []
         self._mems: List[vt.Memory] = []
 
-        if prefix_len <= 0:
+        if self.alloc_len <= 0:
             return
 
         # Allocate in chunks <= 1 GiB to stay well under Vulkan maxStorageBufferRange
-        per_tensor = num_heads * prefix_len * head_dim * 2  # F16
+        per_tensor = num_heads * self.alloc_len * head_dim * 2  # F16
         per_layer = ((per_tensor + 15) & ~15) * 2 + 32
         chunk_cap = 1 << 30
         layers_per_chunk = max(1, chunk_cap // per_layer)
@@ -135,8 +143,8 @@ class PrefixKVCache:
             mem = vt.Memory(dev, cnt * per_layer)
             self._mems.append(mem)
             for _ in range(cnt):
-                self.k.append(mem.tensor([num_heads, prefix_len, head_dim], vt.F16, b""))
-                self.v.append(mem.tensor([num_heads, prefix_len, head_dim], vt.F16, b""))
+                self.k.append(mem.tensor([num_heads, self.alloc_len, head_dim], vt.F16, b""))
+                self.v.append(mem.tensor([num_heads, self.alloc_len, head_dim], vt.F16, b""))
 
 
 class QwenImage21DiT:
@@ -187,7 +195,7 @@ class QwenImage21DiT:
                     # 2D linear weight -> F16 (4.3x faster coopmat1 GEMM vs scalar BF16!)
                     self.w[name] = self.gf.tensor(name, dtype=vt.F16)
             else:
-                # Keep native Q8_0 (59 TFLOPS on RX 7900 XTX)
+                # Keep native Q8_0 (60+ TFLOPS on RX 7900 XTX with 64x128 2-warp tile)
                 self.w[name] = self.gf.tensor(name)
 
     def _build_modulation(self, t_emb: vt.Tensor) -> Tuple[vt.Tensor, vt.Tensor, vt.Tensor, vt.Tensor, vt.Tensor]:
@@ -240,7 +248,8 @@ class QwenImage21DiT:
         return np.ascontiguousarray(np.concatenate(parts, axis=0), dtype=np.float32)
 
     def prepare_session(self, context: np.ndarray, ref_latents: List[np.ndarray],
-                        image_slots: List[int], target_h: int, target_w: int) -> dict:
+                        image_slots: List[int], target_h: int, target_w: int,
+                        enable_fbcache: bool = False) -> dict:
         """Precompute F16 Prefix KV Cache once and build reusable static target-step graph.
 
         Call once per condition (for CFG=1, once per image; for CFG>1, once for pos & once for neg).
@@ -253,8 +262,20 @@ class QwenImage21DiT:
         )
         prefix_len = prefix_pe.shape[0]
         target_len = target_h * target_w
+        total_len = prefix_len + target_len
+        # Use zero-copy in-place KV cache up to 16384 total tokens (~8.5 GB F16 across 32L);
+        # above that (e.g. 2K multi-ref), fall back to prefix-only KV + concat to keep peak VRAM bounded.
+        zero_copy = (total_len <= 16384)
+        kv_cache = PrefixKVCache(prefix_len, target_len, self.NUM_LAYERS, self.NUM_HEADS,
+                                 self.HEAD_DIM, self.dev, zero_copy=zero_copy)
 
-        kv_cache = PrefixKVCache(prefix_len, self.NUM_LAYERS, self.NUM_HEADS, self.HEAD_DIM, self.dev)
+        d_row_bytes = self.HEAD_DIM * 2  # F16 stride along seq dim
+
+        def qkv_proj(xn: vt.Tensor, bp: str, seq_len: int):
+            q = vt.linear(xn, self.w[f"{bp}.attn.to_q.weight"]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+            k = vt.linear(xn, self.w[f"{bp}.attn.to_k.weight"]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+            v = vt.linear(xn, self.w[f"{bp}.attn.to_v.weight"]).reshape(seq_len, self.NUM_HEADS, self.HEAD_DIM)
+            return q, k, v
 
         # 1. Run one-shot Prefix Pass (with t = 0 modulation) to populate F16 Prefix KV Cache!
         if prefix_len > 0:
@@ -262,9 +283,6 @@ class QwenImage21DiT:
             t0_emb_np = timestep_embedding_np(np.array([0.0], dtype=np.float32))
             scale = self.HEAD_DIM ** -0.5
 
-            # Run prefix pass in 4-layer or full 32-layer graph?
-            # 32 layers of prefix tokens (~4150) has ~1000 nodes -> fits easily in one Graph(max_nodes=8192)!
-            # Each layer writes K and V directly into kv_cache.k[i] / kv_cache.v[i] via vt.cpy!
             g_pre = vt.Graph(self.rt, max_nodes=8192)
             g_pre.set_matmul_f32acc(self.f32acc and not self.fa_f16acc)
             with g_pre:
@@ -278,22 +296,31 @@ class QwenImage21DiT:
                 for i in range(self.NUM_LAYERS):
                     bp = f"transformer_blocks.{i}"
                     xn = vt.adaln_mod(h_pre, s1, s1, 0, self.EPS)
-                    q = vt.linear(xn, self.w[f"{bp}.attn.to_q.weight"]).reshape(prefix_len, self.NUM_HEADS, self.HEAD_DIM)
-                    k = vt.linear(xn, self.w[f"{bp}.attn.to_k.weight"]).reshape(prefix_len, self.NUM_HEADS, self.HEAD_DIM)
-                    v = vt.linear(xn, self.w[f"{bp}.attn.to_v.weight"]).reshape(prefix_len, self.NUM_HEADS, self.HEAD_DIM)
+                    q, k, v = qkv_proj(xn, bp, prefix_len)
 
                     q = vt.rms_norm_rope_pe(q, self.w[f"{bp}.attn.norm_q.weight"], pe_pre, self.EPS, True, False)
                     k_f16 = vt.rms_norm_rope_pe(k, self.w[f"{bp}.attn.norm_k.weight"], pe_pre, self.EPS, True, True)
-                    v_f16 = vt.cast(vt.contiguous(vt.permute_pt(v, 0, 2, 1, 3)), vt.F16)
+                    v_perm = vt.permute_pt(v, 0, 2, 1, 3)
 
-                    # Persist F16 K & V directly into the device-resident PrefixKVCache!
-                    ck = vt.cpy(k_f16, kv_cache.k[i])
-                    cv = vt.cpy(v_f16, kv_cache.v[i])
+                    # Persist F16 K & V directly into prefix slice [:prefix_len] of kv_cache
+                    if zero_copy:
+                        k_pre_dst = vt.view_3d(kv_cache.k[i], self.HEAD_DIM, prefix_len, self.NUM_HEADS,
+                                               d_row_bytes, kv_cache.alloc_len * d_row_bytes, 0)
+                        v_pre_dst = vt.view_3d(kv_cache.v[i], self.HEAD_DIM, prefix_len, self.NUM_HEADS,
+                                               d_row_bytes, kv_cache.alloc_len * d_row_bytes, 0)
+                    else:
+                        k_pre_dst = kv_cache.k[i]
+                        v_pre_dst = kv_cache.v[i]
+
+                    ck = vt.cpy(k_f16, k_pre_dst)
+                    cv = vt.cpy(v_perm, v_pre_dst)
                     copies.append(ck)
                     copies.append(cv)
 
                     # Last layer doesn't need attention/MLP for prefix tokens (only K/V are used by target!)
                     if i < self.NUM_LAYERS - 1:
+                        # For flash_attn in prefix pass, read contiguous v_f16 (when zero_copy, v_pre_dst is strided)
+                        v_f16 = vt.cast(vt.contiguous(v_perm), vt.F16) if zero_copy else cv
                         attn = vt.flash_attn(q, k_f16, v_f16, mask_pre, scale).reshape(prefix_len, self.INNER_DIM)
                         attn_out = vt.linear(attn, self.w[f"{bp}.attn.to_out.0.weight"])
                         h_pre = vt.gated_residual(h_pre, attn_out, g1, g1, 0)
@@ -309,34 +336,37 @@ class QwenImage21DiT:
             g_pre.compute()
             # Release prefix graph VRAM before allocating the static target-step graph
             del g_pre, copies, h_pre, pe_pre, mask_pre, t0_in, prefix_hidden_np, s1, g1, s2, g2
-            del q, k, v, k_f16, v_f16, ck, cv, xn
+            del q, k, v, k_f16, v_perm, ck, cv, xn
             gc.collect()
 
-        # 2. Build ONE reusable static Vulkan graph for ALL denoising steps (target tokens ONLY!)
+        # 2. Build reusable static Vulkan graph(s) for ALL denoising steps (target tokens ONLY!)
         pe_tgt_mem = vt.Memory(self.dev, target_pe.nbytes)
         pe_tgt_t = pe_tgt_mem.tensor(list(target_pe.shape), vt.F32, target_pe.tobytes())
 
         scale = self.HEAD_DIM ** -0.5
-        g_step = vt.Graph(self.rt, max_nodes=8192)
-        g_step.set_matmul_f32acc(self.f32acc and not self.fa_f16acc)
-        with g_step:
-            x_in = g_step.input([target_len, self.IN_CHANNELS])
-            t_in = g_step.input([1, 256])
 
-            temb, s1, g1, s2, g2 = self._build_modulation(t_in)
-            h = vt.linear(x_in, self.w["img_in.weight"])
+        def run_target_block(g_cur: vt.Graph, h: vt.Tensor, i: int,
+                             s1: vt.Tensor, g1: vt.Tensor, s2: vt.Tensor, g2: vt.Tensor) -> vt.Tensor:
+            bp = f"transformer_blocks.{i}"
+            xn = vt.adaln_mod(h, s1, s1, 0, self.EPS)
+            q, k, v = qkv_proj(xn, bp, target_len)
 
-            for i in range(self.NUM_LAYERS):
-                bp = f"transformer_blocks.{i}"
-                xn = vt.adaln_mod(h, s1, s1, 0, self.EPS)
-                q = vt.linear(xn, self.w[f"{bp}.attn.to_q.weight"]).reshape(target_len, self.NUM_HEADS, self.HEAD_DIM)
-                k = vt.linear(xn, self.w[f"{bp}.attn.to_k.weight"]).reshape(target_len, self.NUM_HEADS, self.HEAD_DIM)
-                v = vt.linear(xn, self.w[f"{bp}.attn.to_v.weight"]).reshape(target_len, self.NUM_HEADS, self.HEAD_DIM)
+            q = vt.rms_norm_rope_pe(q, self.w[f"{bp}.attn.norm_q.weight"], pe_tgt_t, self.EPS, True, False)
+            k_f16 = vt.rms_norm_rope_pe(k, self.w[f"{bp}.attn.norm_k.weight"], pe_tgt_t, self.EPS, True, True)
+            v_perm = vt.permute_pt(v, 0, 2, 1, 3)
 
-                q = vt.rms_norm_rope_pe(q, self.w[f"{bp}.attn.norm_q.weight"], pe_tgt_t, self.EPS, True, False)
-                k_f16 = vt.rms_norm_rope_pe(k, self.w[f"{bp}.attn.norm_k.weight"], pe_tgt_t, self.EPS, True, True)
-                v_f16 = vt.cast(vt.contiguous(vt.permute_pt(v, 0, 2, 1, 3)), vt.F16)
-
+            if zero_copy:
+                k_tgt_dst = vt.view_3d(kv_cache.k[i], self.HEAD_DIM, target_len, self.NUM_HEADS,
+                                       d_row_bytes, kv_cache.alloc_len * d_row_bytes, prefix_len * d_row_bytes)
+                v_tgt_dst = vt.view_3d(kv_cache.v[i], self.HEAD_DIM, target_len, self.NUM_HEADS,
+                                       d_row_bytes, kv_cache.alloc_len * d_row_bytes, prefix_len * d_row_bytes)
+                ck = vt.cpy(k_f16, k_tgt_dst)
+                cv = vt.cpy(v_perm, v_tgt_dst)
+                g_cur.output(ck, cv)
+                k_all = kv_cache.k[i]
+                v_all = kv_cache.v[i]
+            else:
+                v_f16 = vt.cast(vt.contiguous(v_perm), vt.F16)
                 if prefix_len > 0:
                     k_all = vt.concat(kv_cache.k[i], k_f16, 1)
                     v_all = vt.concat(kv_cache.v[i], v_f16, 1)
@@ -344,30 +374,96 @@ class QwenImage21DiT:
                     k_all = k_f16
                     v_all = v_f16
 
-                attn = vt.flash_attn(q, k_all, v_all, None, scale).reshape(target_len, self.INNER_DIM)
-                attn_out = vt.linear(attn, self.w[f"{bp}.attn.to_out.0.weight"])
-                h = vt.gated_residual(h, attn_out, g1, g1, 0)
+            attn = vt.flash_attn(q, k_all, v_all, None, scale).reshape(target_len, self.INNER_DIM)
+            attn_out = vt.linear(attn, self.w[f"{bp}.attn.to_out.0.weight"])
+            h = vt.gated_residual(h, attn_out, g1, g1, 0)
 
-                xn2 = vt.adaln_mod(h, s2, s2, 0, self.EPS)
-                mlp = vt.linear(
-                    vt.swiglu(vt.linear(xn2, self.w[f"{bp}.img_mlp.gate_up.weight"])),
-                    self.w[f"{bp}.img_mlp.out.weight"],
-                )
-                h = vt.gated_residual(h, mlp, g2, g2, 0)
+            xn2 = vt.adaln_mod(h, s2, s2, 0, self.EPS)
+            mlp = vt.linear(
+                vt.swiglu(vt.linear(xn2, self.w[f"{bp}.img_mlp.gate_up.weight"])),
+                self.w[f"{bp}.img_mlp.out.weight"],
+            )
+            return vt.gated_residual(h, mlp, g2, g2, 0)
 
-            # LastLayer: scale only, no shift
-            last_scale = vt.linear(vt.silu(temb), self.w["norm_out.linear.weight"]).reshape(self.INNER_DIM)
-            h = vt.adaln_mod(h, last_scale, last_scale, 0, self.EPS)
-            out = vt.linear(h, self.w["proj_out.weight"])  # [target_len, 64]
-            g_step.output(out)
+        if not enable_fbcache:
+            g_step = vt.Graph(self.rt, max_nodes=8192)
+            g_step.set_matmul_f32acc(self.f32acc and not self.fa_f16acc)
+            with g_step:
+                x_in = g_step.input([target_len, self.IN_CHANNELS])
+                t_in = g_step.input([1, 256])
 
-        g_step.alloc_static()
+                temb, s1, g1, s2, g2 = self._build_modulation(t_in)
+                h = vt.linear(x_in, self.w["img_in.weight"])
+                for i in range(self.NUM_LAYERS):
+                    h = run_target_block(g_step, h, i, s1, g1, s2, g2)
+
+                last_scale = vt.linear(vt.silu(temb), self.w["norm_out.linear.weight"]).reshape(self.INNER_DIM)
+                h = vt.adaln_mod(h, last_scale, last_scale, 0, self.EPS)
+                out = vt.linear(h, self.w["proj_out.weight"])
+                g_step.output(out)
+
+            g_step.alloc_static()
+            return {
+                "graph": g_step,
+                "x_in": x_in,
+                "t_in": t_in,
+                "out": out,
+                "kv_cache": kv_cache,
+                "pe_tgt_mem": pe_tgt_mem,
+                "pe_tgt_t": pe_tgt_t,
+                "target_h": target_h,
+                "target_w": target_w,
+                "prefix_len": prefix_len,
+            }
+
+        # FBCache split-graph session:
+        #   g_first: img_in + Block 0 -> (h0, r0 = h0 - h_in) [~45 ms]
+        #   g_rest:  Blocks 1..31 + LastLayer -> (out, tail_resid = h31 - h0)
+        #   g_head:  LastLayer(h0 + tail_resid, t) -> out [~1 ms on cache hits]
+        g_first = vt.Graph(self.rt, max_nodes=1024)
+        g_first.set_matmul_f32acc(self.f32acc and not self.fa_f16acc)
+        with g_first:
+            f_x_in = g_first.input([target_len, self.IN_CHANNELS])
+            f_t_in = g_first.input([1, 256])
+            _, f_s1, f_g1, f_s2, f_g2 = self._build_modulation(f_t_in)
+            h_in = vt.linear(f_x_in, self.w["img_in.weight"])
+            h0 = run_target_block(g_first, h_in, 0, f_s1, f_g1, f_s2, f_g2)
+            r0 = vt.sub(h0, h_in)
+            g_first.output(h0, r0)
+        g_first.alloc_static()
+
+        g_rest = vt.Graph(self.rt, max_nodes=8192)
+        g_rest.set_matmul_f32acc(self.f32acc and not self.fa_f16acc)
+        with g_rest:
+            r_h0_in = g_rest.input([target_len, self.INNER_DIM])
+            r_t_in = g_rest.input([1, 256])
+            r_temb, r_s1, r_g1, r_s2, r_g2 = self._build_modulation(r_t_in)
+            h = r_h0_in
+            for i in range(1, self.NUM_LAYERS):
+                h = run_target_block(g_rest, h, i, r_s1, r_g1, r_s2, r_g2)
+            tail_resid = vt.sub(h, r_h0_in)
+            last_scale = vt.linear(vt.silu(r_temb), self.w["norm_out.linear.weight"]).reshape(self.INNER_DIM)
+            h_out = vt.adaln_mod(h, last_scale, last_scale, 0, self.EPS)
+            r_out = vt.linear(h_out, self.w["proj_out.weight"])
+            g_rest.output(r_out, tail_resid)
+        g_rest.alloc_static()
+
+        g_head = vt.Graph(self.rt, max_nodes=512)
+        g_head.set_matmul_f32acc(self.f32acc and not self.fa_f16acc)
+        with g_head:
+            hd_h_in = g_head.input([target_len, self.INNER_DIM])
+            hd_t_in = g_head.input([1, 256])
+            hd_temb, _, _, _, _ = self._build_modulation(hd_t_in)
+            hd_scale = vt.linear(vt.silu(hd_temb), self.w["norm_out.linear.weight"]).reshape(self.INNER_DIM)
+            hd_out = vt.linear(vt.adaln_mod(hd_h_in, hd_scale, hd_scale, 0, self.EPS), self.w["proj_out.weight"])
+            g_head.output(hd_out)
+        g_head.alloc_static()
 
         return {
-            "graph": g_step,
-            "x_in": x_in,
-            "t_in": t_in,
-            "out": out,
+            "fbcache": True,
+            "g_first": g_first, "f_x_in": f_x_in, "f_t_in": f_t_in, "f_h0": h0, "f_r0": r0,
+            "g_rest": g_rest, "r_h0_in": r_h0_in, "r_t_in": r_t_in, "r_out": r_out, "r_tail": tail_resid,
+            "g_head": g_head, "hd_h_in": hd_h_in, "hd_t_in": hd_t_in, "hd_out": hd_out,
             "kv_cache": kv_cache,
             "pe_tgt_mem": pe_tgt_mem,
             "pe_tgt_t": pe_tgt_t,
@@ -382,7 +478,6 @@ class QwenImage21DiT:
         x4 = x_latent[0] if x_latent.ndim == 4 else x_latent
         x_tok = np.ascontiguousarray(x4.reshape(self.IN_CHANNELS, H * W).T, dtype=np.float32)
 
-        # Match ComfyUI BF16 rounding of t: ((t * 1000).to(bf16) / 1000).to(bf16)
         t_f32 = np.array([sigma], dtype=np.float32)
         t_emb = timestep_embedding_np(t_f32, 256)
 
@@ -392,3 +487,64 @@ class QwenImage21DiT:
         g.compute_static()
         out_tok = session["out"].numpy()  # [H*W, 64]
         return np.ascontiguousarray(out_tok.T.reshape(1, self.OUT_CHANNELS, H, W), dtype=np.float32)
+
+    def predict_step_fbcache(self, session: dict, x_latent: np.ndarray, sigma: float,
+                             state: dict, allow_skip: bool = True,
+                             thresh: float = 0.12, max_skip: int = 2,
+                             use_taylor: bool = False) -> Tuple[np.ndarray, bool]:
+        """Adaptive First-Block Cache (optionally combined with 1st-order TaylorSeer residual
+        forecasting when `use_taylor=True`). Returns (velocity, skipped)."""
+        H, W = session["target_h"], session["target_w"]
+        x4 = x_latent[0] if x_latent.ndim == 4 else x_latent
+        x_tok = np.ascontiguousarray(x4.reshape(self.IN_CHANNELS, H * W).T, dtype=np.float32)
+        t_emb = timestep_embedding_np(np.array([sigma], dtype=np.float32), 256)
+
+        # 1. Always run Block 0 (~45 ms)
+        gf = session["g_first"]
+        gf.upload_input(session["f_x_in"], x_tok)
+        gf.upload_input(session["f_t_in"], t_emb)
+        gf.compute_static()
+        h0_np = session["f_h0"].numpy()
+        r0_np = session["f_r0"].numpy()
+
+        can_skip = False
+        if allow_skip and state["prev_r0"] is not None and state["tail_resid"] is not None:
+            rel = float(np.mean(np.abs(r0_np - state["prev_r0"])) / (np.mean(np.abs(state["prev_r0"])) + 1e-6))
+            state["accum"] += rel
+            if state["accum"] < thresh and state["skips"] < max_skip:
+                can_skip = True
+
+        if can_skip:
+            state["skips"] += 1
+            tail_pred = state["tail_resid"]
+            if use_taylor and state.get("prev_tail_resid") is not None:
+                ds_prev = state["tail_sigma"] - state["prev_tail_sigma"]
+                if abs(ds_prev) > 1e-6:
+                    # 1st-order Taylor forecast of Blocks 1..31 residual along sigma
+                    alpha = (sigma - state["tail_sigma"]) / ds_prev
+                    # Clamp extrapolation factor to avoid overshoot on long gaps
+                    alpha = max(-2.0, min(2.0, alpha))
+                    tail_pred = tail_pred + alpha * (tail_pred - state["prev_tail_resid"])
+            h_approx = np.ascontiguousarray(h0_np + tail_pred, dtype=np.float32)
+            gh = session["g_head"]
+            gh.upload_input(session["hd_h_in"], h_approx)
+            gh.upload_input(session["hd_t_in"], t_emb)
+            gh.compute_static()
+            out_tok = session["hd_out"].numpy()
+            return np.ascontiguousarray(out_tok.T.reshape(1, self.OUT_CHANNELS, H, W), dtype=np.float32), True
+
+        # 2. Full compute Blocks 1..31 + LastLayer
+        gr = session["g_rest"]
+        gr.upload_input(session["r_h0_in"], np.ascontiguousarray(h0_np, dtype=np.float32))
+        gr.upload_input(session["r_t_in"], t_emb)
+        gr.compute_static()
+        out_tok = session["r_out"].numpy()
+        if state["tail_resid"] is not None:
+            state["prev_tail_resid"] = state["tail_resid"]
+            state["prev_tail_sigma"] = state["tail_sigma"]
+        state["tail_resid"] = session["r_tail"].numpy().copy()
+        state["tail_sigma"] = sigma
+        state["prev_r0"] = r0_np.copy()
+        state["accum"] = 0.0
+        state["skips"] = 0
+        return np.ascontiguousarray(out_tok.T.reshape(1, self.OUT_CHANNELS, H, W), dtype=np.float32), False
