@@ -664,6 +664,13 @@ Tensor l2_norm(const Tensor& a, float eps) {
     return Tensor(r, &g);
 }
 
+Tensor swiglu(const Tensor& a) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_swiglu(g.ctx(), a.raw());
+    g.add(r);
+    return Tensor(r, &g);
+}
+
 Tensor swiglu_split(const Tensor& a, const Tensor& b) {
     Graph& g = cur();
     ggml_tensor* r = ggml_swiglu_split(g.ctx(), a.raw(), b.raw());
@@ -690,6 +697,40 @@ Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
 Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps) {
     Graph& g = cur();
     ggml_tensor* r = ggml_rms_norm_gated(g.ctx(), x.raw(), weight.raw(), z.raw(), eps);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor rms_norm_rope_pe(const Tensor& x, const Tensor& weight, const Tensor& pe,
+                        float eps, bool transpose_nh, bool out_f16) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_rms_norm_rope_pe(g.ctx(), x.raw(), weight.raw(), pe.raw(),
+                                           eps, transpose_nh, out_f16);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor adaln_mod(const Tensor& x, const Tensor& scale_prefix, const Tensor& scale_target,
+                 int prefix_len, float eps) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_adaln_mod(g.ctx(), x.raw(), scale_prefix.raw(), scale_target.raw(),
+                                    prefix_len, eps);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor gated_residual(const Tensor& x, const Tensor& y, const Tensor& gate_prefix,
+                      const Tensor& gate_target, int prefix_len) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_gated_residual(g.ctx(), x.raw(), y.raw(), gate_prefix.raw(),
+                                         gate_target.raw(), prefix_len);
+    g.add(r);
+    return Tensor(r, &g);
+}
+
+Tensor rms_norm_nchw(const Tensor& x, const Tensor& gamma, float eps, bool silu) {
+    Graph& g = cur();
+    ggml_tensor* r = ggml_rms_norm_nchw(g.ctx(), x.raw(), gamma.raw(), eps, silu);
     g.add(r);
     return Tensor(r, &g);
 }

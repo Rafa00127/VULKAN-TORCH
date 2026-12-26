@@ -656,6 +656,8 @@ void process_shaders() {
                 if (tname == "f16") {
                     string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn_cm1.comp",
                         merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                    string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn_cm1_fa2.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc, "_fa2");
                 } else if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "iq4_nl" || tname == "q8_0" || tname == "f32") {
                     std::string data_a_key = "DATA_A_" + to_uppercase(tname);
                     string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn_cm1.comp",
@@ -1032,6 +1034,11 @@ void process_shaders() {
     string_to_spv("snake_beta_f32", "snake_beta.comp", {});
     string_to_spv("d2s_crop_add_f32", "d2s_crop_add.comp", {});
     string_to_spv("rms_norm_gated_f32", "rms_norm_gated.comp", {});
+    string_to_spv("rms_norm_rope_pe_f32", "rms_norm_rope_pe.comp", {{"D_TYPE", "float"}});
+    string_to_spv("rms_norm_rope_pe_f16", "rms_norm_rope_pe.comp", {{"D_TYPE", "float16_t"}}, true);
+    string_to_spv("adaln_mod_f32", "adaln_mod.comp", {});
+    string_to_spv("gated_residual_f32", "gated_residual.comp", {});
+    string_to_spv("rms_norm_nchw_f32", "rms_norm_nchw.comp", {});
     string_to_spv("moe_group_topk_f32", "moe_group_topk.comp", {});
 
     string_to_spv("pool2d_f32", "pool2d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

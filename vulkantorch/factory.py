@@ -19,7 +19,7 @@ import numpy as np
 import vulkantorch._vulkantorch as _C
 
 __all__ = [
-    "F32", "F16", "I32",
+    "F32", "F16", "BF16", "I32",
     "default_runtime", "set_default_device", "default_device",
     "tensor", "zeros", "ones", "full", "eye", "empty", "rand", "randn",
     "from_numpy", "as_tensor", "to_numpy",
@@ -36,6 +36,7 @@ __all__ = [
 # nothing could ever compute on them.
 F32 = _C.F32
 F16 = _C.F16
+BF16 = _C.BF16
 I32 = 26
 
 _NP_OF = {

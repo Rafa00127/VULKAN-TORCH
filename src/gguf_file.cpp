@@ -124,4 +124,62 @@ Tensor GgufFile::tensor(const std::string& name) {
     return out;
 }
 
+Tensor GgufFile::tensor_as(const std::string& name, ggml_type target_type) {
+    ggml_tensor* t = find(name);
+    if (t == nullptr) throw std::runtime_error("GgufFile: no tensor " + name);
+    if (t->type == target_type) return tensor(name);
+
+    const bool src_ok = (t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32);
+    const bool dst_ok = (target_type == GGML_TYPE_F32 || target_type == GGML_TYPE_F16);
+    if (!src_ok || !dst_ok) {
+        throw std::runtime_error("GgufFile::tensor_as: unsupported conversion for " + name +
+                                 " (" + ggml_type_name(t->type) + " -> " + ggml_type_name(target_type) + ")");
+    }
+
+    const int64_t ne = ggml_nelements(t);
+    const size_t src_bytes = ggml_nbytes(t);
+    const size_t dst_bytes = static_cast<size_t>(ne) * ggml_type_size(target_type);
+    const size_t need = dst_bytes + 16;
+    if (mems_.empty() || mems_.back()->remaining() < need) {
+        mems_.push_back(std::make_shared<Memory>(dev_, std::max(arena_cap_, need)));
+    }
+    Tensor out = mems_.back()->tensor(shape(name), target_type, nullptr, 0);
+
+    const int64_t id = gguf_find_tensor(gguf_, name.c_str());
+    const size_t offset = data_offset_ + gguf_get_tensor_offset(gguf_, id);
+
+    std::ifstream in(std::filesystem::u8path(path_), std::ios::binary);
+    if (!in) throw std::runtime_error("GgufFile: cannot reopen " + path_);
+    in.seekg(static_cast<std::streamoff>(offset));
+
+    std::vector<uint8_t> raw(src_bytes);
+    in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(src_bytes));
+    if (static_cast<size_t>(in.gcount()) != src_bytes) {
+        throw std::runtime_error("GgufFile: short read for " + name);
+    }
+
+    std::vector<float> tmp_f32;
+    const float* f32_ptr = nullptr;
+    if (t->type == GGML_TYPE_F32) {
+        f32_ptr = reinterpret_cast<const float*>(raw.data());
+    } else if (t->type == GGML_TYPE_BF16) {
+        tmp_f32.resize(static_cast<size_t>(ne));
+        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t*>(raw.data()), tmp_f32.data(), ne);
+        f32_ptr = tmp_f32.data();
+    } else {
+        tmp_f32.resize(static_cast<size_t>(ne));
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(raw.data()), tmp_f32.data(), ne);
+        f32_ptr = tmp_f32.data();
+    }
+
+    if (target_type == GGML_TYPE_F32) {
+        ggml_backend_tensor_set(out.raw(), f32_ptr, 0, dst_bytes);
+    } else {
+        std::vector<ggml_fp16_t> dst_f16(static_cast<size_t>(ne));
+        ggml_fp32_to_fp16_row(f32_ptr, dst_f16.data(), ne);
+        ggml_backend_tensor_set(out.raw(), dst_f16.data(), 0, dst_bytes);
+    }
+    return out;
+}
+
 }  // namespace vt

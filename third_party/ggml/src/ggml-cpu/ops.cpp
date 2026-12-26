@@ -6640,6 +6640,159 @@ void ggml_compute_forward_rms_norm_gated(const ggml_compute_params* params, ggml
     }
 }
 
+void ggml_compute_forward_rms_norm_rope_pe(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* x  = dst->src[0];
+    const ggml_tensor* w  = dst->src[1];
+    const ggml_tensor* pe = dst->src[2];
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    const int32_t transpose_nh = dst->op_params[1];
+    const int64_t D = x->ne[0];
+    const int64_t H = x->ne[1];
+    const int64_t N = x->ne[2];
+    const int64_t half_D = D / 2;
+    const int64_t nrows = N * H;
+    const float* xd  = (const float*)x->data;
+    const float* wd  = (const float*)w->data;
+    const float* ped = (const float*)pe->data;
+    const bool out_f16 = (dst->type == GGML_TYPE_F16);
+    float*       yd_f32 = out_f16 ? nullptr : (float*)dst->data;
+    ggml_fp16_t* yd_f16 = out_f16 ? (ggml_fp16_t*)dst->data : nullptr;
+
+    const int64_t r0 = (nrows * params->ith) / params->nth;
+    const int64_t r1 = (nrows * (params->ith + 1)) / params->nth;
+    for (int64_t row = r0; row < r1; ++row) {
+        const int64_t n = row / H;
+        const int64_t h = row - n * H;
+        const float* xr = xd + row * D;
+        const float* pr = ped + n * D;
+        double sum_sq = 0.0;
+        for (int64_t i = 0; i < D; ++i) sum_sq += (double)xr[i] * xr[i];
+        const float inv = 1.0f / sqrtf((float)(sum_sq / (double)D) + eps);
+        const int64_t dst_base = transpose_nh ? ((h * N + n) * D) : (row * D);
+        for (int64_t i = 0; i < half_D; ++i) {
+            const float x0 = xr[2 * i]     * inv * wd[2 * i];
+            const float x1 = xr[2 * i + 1] * inv * wd[2 * i + 1];
+            const float c  = pr[2 * i];
+            const float s  = pr[2 * i + 1];
+            const float y0 = x0 * c - x1 * s;
+            const float y1 = x0 * s + x1 * c;
+            if (out_f16) {
+                yd_f16[dst_base + 2 * i]     = ggml_fp32_to_fp16(y0);
+                yd_f16[dst_base + 2 * i + 1] = ggml_fp32_to_fp16(y1);
+            } else {
+                yd_f32[dst_base + 2 * i]     = y0;
+                yd_f32[dst_base + 2 * i + 1] = y1;
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_adaln_mod(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* x  = dst->src[0];
+    const ggml_tensor* sp = dst->src[1];
+    const ggml_tensor* st = dst->src[2];
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    const int32_t prefix_len = dst->op_params[1];
+    const int64_t dim = x->ne[0];
+    const int64_t nrows = ggml_nelements(x) / dim;
+    const float* xd  = (const float*)x->data;
+    const float* spd = (const float*)sp->data;
+    const float* std_w = (const float*)st->data;
+    float* yd = (float*)dst->data;
+
+    const int64_t r0 = (nrows * params->ith) / params->nth;
+    const int64_t r1 = (nrows * (params->ith + 1)) / params->nth;
+    for (int64_t r = r0; r < r1; ++r) {
+        const float* xr = xd + r * dim;
+        float* yr = yd + r * dim;
+        double sum = 0.0;
+        for (int64_t i = 0; i < dim; ++i) sum += (double)xr[i];
+        const float mean = (float)(sum / (double)dim);
+        double var_sum = 0.0;
+        for (int64_t i = 0; i < dim; ++i) {
+            const double d = (double)xr[i] - (double)mean;
+            var_sum += d * d;
+        }
+        const float inv = 1.0f / sqrtf((float)(var_sum / (double)dim) + eps);
+        const float* sc = (r < prefix_len) ? spd : std_w;
+        for (int64_t i = 0; i < dim; ++i) {
+            yr[i] = (xr[i] - mean) * inv * (1.0f + sc[i]);
+        }
+    }
+}
+
+void ggml_compute_forward_gated_residual(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* x  = dst->src[0];
+    const ggml_tensor* y  = dst->src[1];
+    const ggml_tensor* gp = dst->src[2];
+    const ggml_tensor* gt = dst->src[3];
+    const int32_t prefix_len = dst->op_params[0];
+    const int64_t dim = x->ne[0];
+    const int64_t nrows = ggml_nelements(x) / dim;
+    const float* xd  = (const float*)x->data;
+    const float* yd  = (const float*)y->data;
+    const float* gpd = (const float*)gp->data;
+    const float* gtd = (const float*)gt->data;
+    float* dd = (float*)dst->data;
+
+    const int64_t r0 = (nrows * params->ith) / params->nth;
+    const int64_t r1 = (nrows * (params->ith + 1)) / params->nth;
+    for (int64_t r = r0; r < r1; ++r) {
+        const float* xr = xd + r * dim;
+        const float* yr = yd + r * dim;
+        float* dr = dd + r * dim;
+        const float* g = (r < prefix_len) ? gpd : gtd;
+        for (int64_t i = 0; i < dim; ++i) {
+            dr[i] = xr[i] + yr[i] * g[i];
+        }
+    }
+}
+
+void ggml_compute_forward_rms_norm_nchw(const ggml_compute_params* params, ggml_tensor* dst) {
+    const ggml_tensor* x = dst->src[0];
+    const ggml_tensor* g = dst->src[1];
+    float eps = 1e-12f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    const int32_t do_silu = dst->op_params[1];
+    const int64_t W  = x->ne[0];
+    const int64_t H  = x->ne[1];
+    const int64_t C  = x->ne[2];
+    const int64_t N  = x->ne[3];
+    const int64_t HW = H * W;
+    const int64_t total_pix = N * HW;
+    const float* xd = (const float*)x->data;
+    const float* gd = (const float*)g->data;
+    float* yd = (float*)dst->data;
+    const float sqrt_c = sqrtf((float)C);
+
+    const int64_t p0 = (total_pix * params->ith) / params->nth;
+    const int64_t p1 = (total_pix * (params->ith + 1)) / params->nth;
+    for (int64_t pix = p0; pix < p1; ++pix) {
+        const int64_t n   = pix / HW;
+        const int64_t rem = pix - n * HW;
+        const int64_t base = n * C * HW + rem;
+        double sum_sq = 0.0;
+        for (int64_t c = 0; c < C; ++c) {
+            const double v = xd[base + c * HW];
+            sum_sq += v * v;
+        }
+        const float denom = fmaxf(sqrtf((float)sum_sq), eps);
+        const float scale = sqrt_c / denom;
+        if (do_silu) {
+            for (int64_t c = 0; c < C; ++c) {
+                const float v = xd[base + c * HW] * scale * gd[c];
+                yd[base + c * HW] = v / (1.0f + expf(-v));
+            }
+        } else {
+            for (int64_t c = 0; c < C; ++c) {
+                yd[base + c * HW] = xd[base + c * HW] * scale * gd[c];
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_moe_group_topk(const ggml_compute_params* params, ggml_tensor* dst) {
     const ggml_tensor* scores = dst->src[0];
     const int32_t* op_p = (const int32_t*)dst->op_params;

@@ -1941,6 +1941,22 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_rms_norm_gated(params, tensor);
             } break;
+        case GGML_OP_RMS_NORM_ROPE_PE:
+            {
+                ggml_compute_forward_rms_norm_rope_pe(params, tensor);
+            } break;
+        case GGML_OP_ADALN_MOD:
+            {
+                ggml_compute_forward_adaln_mod(params, tensor);
+            } break;
+        case GGML_OP_GATED_RESIDUAL:
+            {
+                ggml_compute_forward_gated_residual(params, tensor);
+            } break;
+        case GGML_OP_RMS_NORM_NCHW:
+            {
+                ggml_compute_forward_rms_norm_nchw(params, tensor);
+            } break;
         case GGML_OP_MOE_GROUP_TOPK:
             {
                 ggml_compute_forward_moe_group_topk(params, tensor);
@@ -2393,6 +2409,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SNAKE_BETA:
         case GGML_OP_D2S_CROP_ADD:
         case GGML_OP_RMS_NORM_GATED:
+        case GGML_OP_RMS_NORM_ROPE_PE:
+        case GGML_OP_ADALN_MOD:
+        case GGML_OP_GATED_RESIDUAL:
+        case GGML_OP_RMS_NORM_NCHW:
         case GGML_OP_MOE_GROUP_TOPK:
         case GGML_OP_FFT_R2C:
         case GGML_OP_FFT_C2R:

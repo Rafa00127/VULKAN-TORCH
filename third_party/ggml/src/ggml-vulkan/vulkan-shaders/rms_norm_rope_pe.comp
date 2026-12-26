@@ -1,0 +1,69 @@
+#version 450
+
+// rms_norm_rope_pe: fused per-head RMSNorm + weight + precomputed 2D/3D PE RoPE (NORMAL interleaved pairs)
+// with optional [N, H, D] -> [H, N, D] layout transpose and F32/F16 output.
+//
+// Binding 0: x   (F32, contiguous [N, H, D], ggml ne=[D, H, N])
+// Binding 1: w   (F32, contiguous [D])
+// Binding 2: pe  (F32, contiguous [N, D/2, 2], ggml ne=[2, D/2, N] -> (cos, sin) pairs)
+// Binding 3: dst (D_TYPE: float or float16_t; if transpose_nh==0: [N, H, D], else: [H, N, D])
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout (binding = 0) readonly  buffer X  { float  data_x[];  };
+layout (binding = 1) readonly  buffer W  { float  data_w[];  };
+layout (binding = 2) readonly  buffer PE { vec2   data_pe[]; };
+layout (binding = 3) writeonly buffer D  { D_TYPE data_d[];  };
+
+layout (push_constant) uniform parameter {
+    uint N;
+    uint H;
+    uint dim;
+    float eps;
+    uint transpose_nh;
+} p;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+shared float sh[64];
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    const uint total_rows = p.N * p.H;
+    if (row >= total_rows) return;
+
+    const uint n = row / p.H;
+    const uint h = row - n * p.H;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint half_dim = p.dim >> 1;
+    const uint x_base = row * p.dim;
+
+    float sum_sq = 0.0f;
+    for (uint i = tid; i < half_dim; i += 64u) {
+        const float x0 = data_x[x_base + 2u * i];
+        const float x1 = data_x[x_base + 2u * i + 1u];
+        sum_sq += x0 * x0 + x1 * x1;
+    }
+    sh[tid] = sum_sq;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sh[tid] += sh[tid + s];
+        }
+        barrier();
+    }
+
+    const float inv_rms = inversesqrt(sh[0] / float(p.dim) + p.eps);
+    const uint dst_base = (p.transpose_nh != 0u) ? ((h * p.N + n) * p.dim) : x_base;
+    const uint pe_base = n * half_dim;
+
+    for (uint i = tid; i < half_dim; i += 64u) {
+        const float x0 = data_x[x_base + 2u * i]      * inv_rms * data_w[2u * i];
+        const float x1 = data_x[x_base + 2u * i + 1u] * inv_rms * data_w[2u * i + 1u];
+        const vec2 cs = data_pe[pe_base + i];
+        data_d[dst_base + 2u * i]      = D_TYPE(x0 * cs.x - x1 * cs.y);
+        data_d[dst_base + 2u * i + 1u] = D_TYPE(x0 * cs.y + x1 * cs.x);
+    }
+}

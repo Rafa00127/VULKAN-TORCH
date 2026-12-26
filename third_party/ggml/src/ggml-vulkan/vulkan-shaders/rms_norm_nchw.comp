@@ -1,0 +1,54 @@
+#version 450
+
+// rms_norm_nchw: channel-first RMSNorm (Wan2.2 VAE RMS_norm) with optional fused SiLU:
+//   y[n, c, h, w] = x[n, c, h, w] * (sqrt(C) / max(sqrt(sum_c x^2), eps)) * gamma[c]
+//   if (silu != 0) y = y / (1 + exp(-y))
+//
+// Binding 0: x     (F32, contiguous [N, C, H, W], ggml ne=[W, H, C, N])
+// Binding 1: gamma (F32, contiguous [C])
+// Binding 2: dst   (F32, contiguous [N, C, H, W])
+
+layout (binding = 0) readonly  buffer X { float data_x[]; };
+layout (binding = 1) readonly  buffer G { float data_g[]; };
+layout (binding = 2) writeonly buffer D { float data_d[]; };
+
+layout (push_constant) uniform parameter {
+    uint N;
+    uint C;
+    uint HW;
+    float eps;
+    uint do_silu;
+} p;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint pix = (gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x) * 256u
+                   + gl_LocalInvocationID.x;
+    const uint total_pix = p.N * p.HW;
+    if (pix >= total_pix) return;
+
+    const uint n   = pix / p.HW;
+    const uint rem = pix - n * p.HW;
+    const uint base = n * p.C * p.HW + rem;
+
+    float sum_sq = 0.0f;
+    for (uint c = 0u; c < p.C; ++c) {
+        const float v = data_x[base + c * p.HW];
+        sum_sq += v * v;
+    }
+
+    const float denom = max(sqrt(sum_sq), p.eps);
+    const float scale = sqrt(float(p.C)) / denom;
+
+    if (p.do_silu != 0u) {
+        for (uint c = 0u; c < p.C; ++c) {
+            const float v = data_x[base + c * p.HW] * scale * data_g[c];
+            data_d[base + c * p.HW] = v / (1.0f + exp(-v));
+        }
+    } else {
+        for (uint c = 0u; c < p.C; ++c) {
+            data_d[base + c * p.HW] = data_x[base + c * p.HW] * scale * data_g[c];
+        }
+    }
+}

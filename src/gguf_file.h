@@ -35,6 +35,8 @@ public:
     size_t nbytes(const std::string& name) const;
 
     Tensor tensor(const std::string& name);  // copy into Memory(device)
+    // Load tensor converting BF16/F16/F32 to target_type (GGML_TYPE_F32 or GGML_TYPE_F16) on host.
+    Tensor tensor_as(const std::string& name, ggml_type target_type);
 
 private:
     ggml_tensor* find(const std::string& name) const;

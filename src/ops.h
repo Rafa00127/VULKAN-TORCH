@@ -172,13 +172,21 @@ Tensor clamp(const Tensor& a, float min_v, float max_v);
 Tensor gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v,
                        const Tensor& g, const Tensor& beta, const Tensor& state);
 Tensor l2_norm(const Tensor& a, float eps = 1e-6f);
+Tensor swiglu(const Tensor& a);
 Tensor swiglu_split(const Tensor& a, const Tensor& b);
 
-// Fused custom Vulkan/CPU ops for ACE Music / Qwen3.5
+// Fused custom Vulkan/CPU ops for ACE Music / Qwen3.5 / Qwen-Image 2.1
 Tensor snake_beta(const Tensor& x, const Tensor& alpha, const Tensor& inv_beta);
 Tensor d2s_crop_add(const Tensor& h, const Tensor& shortcut, const Tensor& bias,
                     int st, int sf, int t0, int f0);
 Tensor rms_norm_gated(const Tensor& x, const Tensor& weight, const Tensor& z, float eps = 1e-6f);
+Tensor rms_norm_rope_pe(const Tensor& x, const Tensor& weight, const Tensor& pe,
+                        float eps = 1e-6f, bool transpose_nh = false, bool out_f16 = false);
+Tensor adaln_mod(const Tensor& x, const Tensor& scale_prefix, const Tensor& scale_target,
+                 int prefix_len = 0, float eps = 1e-6f);
+Tensor gated_residual(const Tensor& x, const Tensor& y, const Tensor& gate_prefix,
+                      const Tensor& gate_target, int prefix_len = 0);
+Tensor rms_norm_nchw(const Tensor& x, const Tensor& gamma, float eps = 1e-12f, bool silu = false);
 
 // 2D real FFT pair (ortho rfft2 / irfft2). r2c: PT [C,H,W] -> PT [2C,Wf,H]
 // ([all Re | all Im], spatial axes swapped); c2r: inverse back to [C,H,W].

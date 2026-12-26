@@ -1,0 +1,254 @@
+"""End-to-end Qwen-Image 2.1 Text-to-Image & Multi-Image Edit pipeline on VulkanTorch.
+
+Matches ComfyUI workflow (`TextEncodeQwenImage21` + `ModelSamplingFlux(shift=0.69)` +
+`simple` scheduler + `euler` sampler + `QwenImage21Cache` + Wan2.2 2D RGBA VAE).
+"""
+
+import gc
+import math
+import os
+import time
+from typing import Callable, List, Optional, Tuple
+import numpy as np
+from PIL import Image
+import vulkantorch as vt
+
+from .vae import QwenImage21VAE, process_latent_in, process_latent_out
+from .text_encoder import Qwen3VLEncoder
+from .dit import QwenImage21DiT
+
+
+def flux_time_shift(mu: float, t: np.ndarray) -> np.ndarray:
+    e_mu = math.exp(mu)
+    return e_mu / (e_mu + (1.0 / t - 1.0))
+
+
+def simple_flux_sigmas(steps: int, shift: float = 0.69, timesteps: int = 10000) -> np.ndarray:
+    """Exact match to ComfyUI ModelSamplingFlux(shift=0.69) + simple_scheduler(steps)."""
+    ts = np.arange(1, timesteps + 1, dtype=np.float64) / float(timesteps)
+    table = flux_time_shift(shift, ts)
+    ss = float(timesteps) / float(steps)
+    sigs = [float(table[-(1 + int(i * ss))]) for i in range(steps)] + [0.0]
+    return np.array(sigs, dtype=np.float32)
+
+
+def resize_ref_image(pil_img: Image.Image, resolution: int = 1024) -> Tuple[np.ndarray, np.ndarray, int, int]:
+    """Resize reference image identically to ComfyUI TextEncodeQwenImage21.
+
+    Returns:
+      img_vae: [H, W, 3|4] float32 in [0, 1] (preserves alpha if RGBA)
+      img_vl:  [H, W, 3]   float32 in [0, 1] (alpha composited over white for ViT)
+      width, height (multiples of 32)
+    """
+    has_alpha = pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info)
+    img = pil_img.convert("RGBA" if has_alpha else "RGB")
+    ow, oh = img.size
+
+    if resolution > 0:
+        ratio = ow / float(oh)
+        width = round(math.sqrt(resolution * resolution * ratio) / 32.0) * 32
+        height = round(math.sqrt(resolution * resolution / ratio) / 32.0) * 32
+    else:
+        width = round(ow / 32.0) * 32
+        height = round(oh / 32.0) * 32
+    width = max(32, int(width))
+    height = max(32, int(height))
+
+    if (width, height) != (ow, oh):
+        img = img.resize((width, height), Image.LANCZOS)
+
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    if arr.shape[-1] == 4:
+        alpha = arr[:, :, 3:4]
+        rgb = arr[:, :, :3] * alpha + (1.0 - alpha)
+        img_vae = arr
+        img_vl = np.ascontiguousarray(rgb, dtype=np.float32)
+    else:
+        img_vae = arr
+        img_vl = arr
+    return img_vae, img_vl, width, height
+
+
+def resolve_default_paths(models_dir: str) -> Tuple[str, str, str, str]:
+    """Locate default Qwen-Image 2.1 model files inside a models directory."""
+    dit = os.path.join(models_dir, "diffusion_models", "qwen_image_2.1-Q8_0.gguf")
+    llm = os.path.join(models_dir, "text_encoders", "Qwen3VL-8B-Instruct-Q4_K_M.gguf")
+    mmproj = os.path.join(models_dir, "text_encoders", "mmproj-Qwen3VL-8B-Instruct-F16.gguf")
+    vae = os.path.join(models_dir, "vae", "qwen_image_2.1_vae_bf16.safetensors")
+    return dit, llm, mmproj, vae
+
+
+class QwenImage21Pipeline:
+    """High-level Qwen-Image 2.1 pipeline (T2I & multi-image Edit) on VulkanTorch."""
+
+    def __init__(
+        self,
+        dit_path: str,
+        llm_path: str,
+        mmproj_path: Optional[str],
+        vae_path: str,
+        rt: Optional[vt.Runtime] = None,
+        f32acc: bool = True,
+        fa_f16acc: bool = False,
+        keep_te_loaded: bool = False,
+    ):
+        self.dit_path = dit_path
+        self.llm_path = llm_path
+        self.mmproj_path = mmproj_path
+        self.vae_path = vae_path
+        self.rt = rt if rt is not None else vt.Runtime()
+        self.f32acc = f32acc
+        self.fa_f16acc = fa_f16acc
+        self.keep_te_loaded = keep_te_loaded
+
+        self._vae: Optional[QwenImage21VAE] = None
+        self._te: Optional[Qwen3VLEncoder] = None
+        self._dit: Optional[QwenImage21DiT] = None
+
+    @classmethod
+    def from_models_dir(cls, models_dir: str, **kwargs) -> "QwenImage21Pipeline":
+        dit, llm, mmproj, vae = resolve_default_paths(models_dir)
+        return cls(dit, llm, mmproj, vae, **kwargs)
+
+    def _ensure_vae(self) -> QwenImage21VAE:
+        if self._vae is None:
+            self._vae = QwenImage21VAE(self.vae_path, self.rt, f32acc=self.f32acc)
+        return self._vae
+
+    def _ensure_te(self) -> Qwen3VLEncoder:
+        if self._te is None:
+            self._te = Qwen3VLEncoder(self.llm_path, self.mmproj_path, self.rt, f32acc=self.f32acc)
+        return self._te
+
+    def _ensure_dit(self) -> QwenImage21DiT:
+        if self._dit is None:
+            self._dit = QwenImage21DiT(self.dit_path, self.rt, f32acc=self.f32acc, fa_f16acc=self.fa_f16acc)
+        return self._dit
+
+    def unload_text_encoder(self):
+        if self._te is not None:
+            self._te = None
+            gc.collect()
+
+    def unload_dit(self):
+        if self._dit is not None:
+            self._dit = None
+            gc.collect()
+
+    def generate(
+        self,
+        prompt: str,
+        images: Optional[List[Image.Image]] = None,
+        negative_prompt: str = "",
+        resolution: int = 1024,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        steps: int = 25,
+        cfg: float = 1.0,
+        seed: int = 42,
+        shift: float = 0.69,
+        progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    ) -> Tuple[Image.Image, dict]:
+        """Run full Qwen-Image 2.1 generation or image editing.
+
+        Args:
+          prompt:          Positive text instruction.
+          images:          Optional list of reference PIL images (for image edit).
+          negative_prompt: Negative prompt (used only when cfg != 1.0).
+          resolution:      Reference image target resolution (multiple of 32; 0 keeps original size rounded to 32).
+          width, height:   Optional custom output canvas size (multiple of 32). Defaults to first ref image's resized size, or 1024x1024 for T2I.
+          steps:           Denoising steps (default 25).
+          cfg:             Classifier-free guidance scale (default 1.0, matching official Qwen-Image 2.1 workflow).
+          seed:            RNG seed for initial Gaussian latent noise.
+          shift:           Flux time shift mu (default 0.69).
+        """
+        t_total0 = time.perf_counter()
+        timings: dict = {}
+        images = images or []
+
+        # 1. Resize reference images & encode with VAE
+        vae = self._ensure_vae()
+        ref_latents: List[np.ndarray] = []
+        images_vl: List[np.ndarray] = []
+        out_w = out_h = resolution if resolution > 0 else 1024
+
+        t0 = time.perf_counter()
+        for pil_img in images:
+            img_vae, img_vl, rw, rh = resize_ref_image(pil_img, resolution=resolution)
+            if not images_vl:
+                out_w, out_h = rw, rh
+            images_vl.append(img_vl)
+            z_raw = vae.encode(img_vae)
+            ref_latents.append(process_latent_in(z_raw))
+        timings["vae_encode_s"] = time.perf_counter() - t0
+
+        if width is not None:
+            out_w = max(32, (int(width) // 32) * 32)
+        if height is not None:
+            out_h = max(32, (int(height) // 32) * 32)
+        lh, lw = out_h // 16, out_w // 16
+
+        # 2. Encode prompt (+ images) with Qwen3-VL 8B + Vision Tower
+        t0 = time.perf_counter()
+        te = self._ensure_te()
+        keep_vision = len(ref_latents) == 0
+        pos_ctx, pos_slots = te.encode(prompt, images_rgb_01=images_vl, keep_vision=keep_vision)
+        neg_ctx, neg_slots = (None, [])
+        if abs(cfg - 1.0) > 1e-6:
+            neg_ctx, neg_slots = te.encode(negative_prompt, images_rgb_01=images_vl, keep_vision=keep_vision)
+        timings["text_encode_s"] = time.perf_counter() - t0
+
+        # Optionally release Qwen3-VL (~6 GB VRAM) before loading DiT + F16 Prefix KV Cache
+        del te
+        if not self.keep_te_loaded:
+            self.unload_text_encoder()
+
+        # 3. Load DiT & run Prefix Pass + Euler Sampling
+        t0 = time.perf_counter()
+        dit = self._ensure_dit()
+        timings["dit_load_s"] = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        pos_sess = dit.prepare_session(pos_ctx, ref_latents, pos_slots, lh, lw)
+        neg_sess = None
+        if abs(cfg - 1.0) > 1e-6:
+            neg_sess = dit.prepare_session(neg_ctx, ref_latents, neg_slots, lh, lw)
+        timings["dit_prefix_s"] = time.perf_counter() - t0
+
+        # Initial Gaussian noise in [1, 64, lh, lw]
+        rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
+        x = rng.standard_normal((1, 64, lh, lw)).astype(np.float32)
+
+        sigmas = simple_flux_sigmas(steps, shift=shift)
+        t_samp0 = time.perf_counter()
+        for i in range(steps):
+            ts0 = time.perf_counter()
+            sigma = float(sigmas[i])
+            sigma_next = float(sigmas[i + 1])
+            v = dit.predict_step(pos_sess, x, sigma)
+            if neg_sess is not None:
+                v_neg = dit.predict_step(neg_sess, x, sigma)
+                v = v_neg + cfg * (v - v_neg)
+            # CONST Euler update: denoised = x - v * sigma; d = (x - denoised) / sigma = v
+            x = x + v * (sigma_next - sigma)
+            if progress_cb is not None:
+                progress_cb(i + 1, steps, time.perf_counter() - ts0)
+        timings["dit_sample_s"] = time.perf_counter() - t_samp0
+        timings["dit_ms_per_step"] = timings["dit_sample_s"] / max(1, steps) * 1000.0
+
+        # Release prefix KV cache sessions before VAE decode
+        del pos_sess, neg_sess
+        gc.collect()
+
+        # 4. VAE decode
+        t0 = time.perf_counter()
+        z_raw_out = process_latent_out(x)
+        img_rgba = vae.decode(z_raw_out)[0]  # [H, W, 4] float32 in [0, 1]
+        timings["vae_decode_s"] = time.perf_counter() - t0
+        timings["total_s"] = time.perf_counter() - t_total0
+        timings["output_size"] = (out_w, out_h)
+
+        # Save RGB unless input had alpha and output uses transparency
+        out_u8 = np.clip(np.round(img_rgba[:, :, :3] * 255.0), 0, 255).astype(np.uint8)
+        pil_out = Image.fromarray(out_u8, mode="RGB")
+        return pil_out, timings

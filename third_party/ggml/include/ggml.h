@@ -600,6 +600,12 @@ extern "C" {
         GGML_OP_FFT_R2C,
         GGML_OP_FFT_C2R,
 
+        // Fused Qwen-Image 2.1 DiT & Wan2.2 VAE ops
+        GGML_OP_RMS_NORM_ROPE_PE,
+        GGML_OP_ADALN_MOD,
+        GGML_OP_GATED_RESIDUAL,
+        GGML_OP_RMS_NORM_NCHW,
+
         GGML_OP_COUNT,
     };
 
@@ -2269,6 +2275,48 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_fft_c2r_2d(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    // Fused per-head RMSNorm + weight + precomputed PE RoPE (NORMAL pairs),
+    // with optional [N, H, D] -> [H, N, D] transpose and F16 output.
+    // x: F32 ne=[D, H, N]; w: F32 ne=[D]; pe: F32 ne=[2, D/2, N] (cos, sin).
+    GGML_API struct ggml_tensor * ggml_rms_norm_rope_pe(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * pe,
+            float                 eps,
+            bool                  transpose_nh,
+            bool                  out_f16);
+
+    // Fused AdaLN modulation: LayerNorm(x, eps) * (1 + scale), with prefix/target scale split.
+    // x: F32 ne=[D, N]; scale_prefix, scale_target: F32 ne=[D].
+    GGML_API struct ggml_tensor * ggml_adaln_mod(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * scale_prefix,
+            struct ggml_tensor  * scale_target,
+            int32_t               prefix_len,
+            float                 eps);
+
+    // Fused gated residual: x + y * gate, with prefix/target gate split.
+    // x, y: F32 ne=[D, N]; gate_prefix, gate_target: F32 ne=[D].
+    GGML_API struct ggml_tensor * ggml_gated_residual(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * y,
+            struct ggml_tensor  * gate_prefix,
+            struct ggml_tensor  * gate_target,
+            int32_t               prefix_len);
+
+    // Channel-first RMSNorm (Wan2.2 VAE) with optional fused SiLU:
+    // y[n,c,h,w] = x[n,c,h,w] * (sqrt(C) / max(sqrt(sum_c x^2), eps)) * gamma[c]
+    // x: F32 ne=[W, H, C, N] (PT [N, C, H, W]); gamma: F32 ne=[C].
+    GGML_API struct ggml_tensor * ggml_rms_norm_nchw(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gamma,
+            float                 eps,
+            bool                  silu);
 
     // a: [OC*IC, KD, KH, KW]
     // b: [N*IC, ID, IH, IW]

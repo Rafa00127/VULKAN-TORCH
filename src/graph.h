@@ -52,6 +52,9 @@ public:
     Tensor input(const std::vector<int64_t>& pt_shape, const std::vector<float>& data);
     // I32 input (e.g. get_rows indices).
     Tensor input_i32(const std::vector<int64_t>& pt_shape, const void* data, size_t bytes);
+    // F16 input (e.g. flash_attn masks / F16 activations).
+    Tensor input_f16(const std::vector<int64_t>& pt_shape);
+    Tensor input_f16(const std::vector<int64_t>& pt_shape, const void* data, size_t bytes);
 
     void set_input(ggml_tensor* node, const void* data, size_t bytes);
     // Directly upload host data into an already-allocated input tensor (after

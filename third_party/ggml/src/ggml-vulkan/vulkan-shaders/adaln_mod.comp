@@ -1,0 +1,69 @@
+#version 450
+
+// adaln_mod: fused LayerNorm(x, eps) * (1.0 + scale), with dual prefix/target modulation:
+//   rows [0 .. prefix_len-1] use scale_prefix, rows [prefix_len .. nrows-1] use scale_target.
+//
+// Binding 0: x            (F32, nrows * D contiguous)
+// Binding 1: scale_prefix (F32, D contiguous)
+// Binding 2: scale_target (F32, D contiguous)
+// Binding 3: dst          (F32, nrows * D contiguous)
+
+layout (binding = 0) readonly  buffer X  { float data_x[];  };
+layout (binding = 1) readonly  buffer SP { float data_sp[]; };
+layout (binding = 2) readonly  buffer ST { float data_st[]; };
+layout (binding = 3) writeonly buffer D  { float data_d[];  };
+
+layout (push_constant) uniform parameter {
+    uint nrows;
+    uint dim;
+    uint prefix_len;
+    float eps;
+} p;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared float sh[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    if (row >= p.nrows) return;
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = row * p.dim;
+
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        sum += data_x[base + i];
+    }
+    sh[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    const float mean = sh[0] / float(p.dim);
+    barrier();
+
+    float var_sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        const float d = data_x[base + i] - mean;
+        var_sum += d * d;
+    }
+    sh[tid] = var_sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    const float inv_std = inversesqrt(sh[0] / float(p.dim) + p.eps);
+
+    if (row < p.prefix_len) {
+        for (uint i = tid; i < p.dim; i += 256u) {
+            data_d[base + i] = (data_x[base + i] - mean) * inv_std * (1.0f + data_sp[i]);
+        }
+    } else {
+        for (uint i = tid; i < p.dim; i += 256u) {
+            data_d[base + i] = (data_x[base + i] - mean) * inv_std * (1.0f + data_st[i]);
+        }
+    }
+}

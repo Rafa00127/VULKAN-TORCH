@@ -110,6 +110,19 @@ Tensor Graph::input_i32(const std::vector<int64_t>& pt_shape, const void* data, 
     return Tensor(t, this);
 }
 
+Tensor Graph::input_f16(const std::vector<int64_t>& pt_shape) {
+    ggml_tensor* t = new_tensor_pt(ctx_, GGML_TYPE_F16, pt_shape);
+    ggml_set_input(t);
+    return Tensor(t, this);
+}
+
+Tensor Graph::input_f16(const std::vector<int64_t>& pt_shape, const void* data, size_t bytes) {
+    ggml_tensor* t = new_tensor_pt(ctx_, GGML_TYPE_F16, pt_shape);
+    ggml_set_input(t);
+    set_input(t, data, bytes);
+    return Tensor(t, this);
+}
+
 void Graph::set_input(ggml_tensor* node, const void* data, size_t bytes) {
     // Reuse existing storage capacity when updating an already-registered input
     // so hot replay loops do zero heap allocations.

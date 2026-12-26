@@ -77,6 +77,10 @@ void ggml_compute_forward_snake_1d(const struct ggml_compute_params * params, st
 void ggml_compute_forward_snake_beta(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_d2s_crop_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_gated(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_rms_norm_rope_pe(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_adaln_mod(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_gated_residual(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_rms_norm_nchw(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_moe_group_topk(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fft_r2c(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fft_c2r(const struct ggml_compute_params * params, struct ggml_tensor * dst);

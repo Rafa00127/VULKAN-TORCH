@@ -237,6 +237,17 @@ PYBIND11_MODULE(_vulkantorch, m) {
                 return g.input_i32(shape, info.ptr, nbytes);
             },
             py::arg("shape"), py::arg("data_bytes"))
+        .def("input_f16", py::overload_cast<const std::vector<int64_t>&>(&Graph::input_f16),
+             py::arg("shape"))
+        .def(
+            "input_f16",
+            [](Graph& g, const std::vector<int64_t>& shape, py::buffer b) {
+                py::buffer_info info = b.request();
+                check_c_contiguous(info, "Graph.input_f16");
+                const size_t nbytes = static_cast<size_t>(info.size) * static_cast<size_t>(info.itemsize);
+                return g.input_f16(shape, info.ptr, nbytes);
+            },
+            py::arg("shape"), py::arg("data_bytes"))
         // graph-cache replay: update a captured input, then compute()
         // compute() is one-shot; replaying a scheduler-allocated graph changes the result,
         // so use alloc_static() once after capture, then compute_static() every replay.
@@ -338,14 +349,20 @@ PYBIND11_MODULE(_vulkantorch, m) {
         .def("type_name", &GgufFile::type_name, py::arg("name"))
         .def("nbytes", &GgufFile::nbytes, py::arg("name"))
         .def("tensor",
-             [](GgufFile& f, const std::string& name) {
-                 py::gil_scoped_release release;   // disk read + H2D upload
-                 return f.tensor(name);
+             [](GgufFile& f, const std::string& name, py::object dtype) {
+                 if (dtype.is_none()) {
+                     py::gil_scoped_release release;
+                     return f.tensor(name);
+                 }
+                 const ggml_type target = static_cast<ggml_type>(dtype.cast<int>());
+                 py::gil_scoped_release release;
+                 return f.tensor_as(name, target);
              },
-             py::arg("name"));
+             py::arg("name"), py::arg("dtype") = py::none());
 
     m.attr("F32") = static_cast<int>(GGML_TYPE_F32);
     m.attr("F16") = static_cast<int>(GGML_TYPE_F16);
+    m.attr("BF16") = static_cast<int>(GGML_TYPE_BF16);
 
     m.def("matmul", &matmul, py::arg("a"), py::arg("b"));
     m.def("bmm", &bmm, py::arg("a"), py::arg("b"));
@@ -466,12 +483,21 @@ PYBIND11_MODULE(_vulkantorch, m) {
     m.def("gated_delta_net", &gated_delta_net, py::arg("q"), py::arg("k"), py::arg("v"),
           py::arg("g"), py::arg("beta"), py::arg("state"));
     m.def("l2_norm", &l2_norm, py::arg("a"), py::arg("eps") = 1e-6f);
+    m.def("swiglu", &swiglu, py::arg("a"));
     m.def("swiglu_split", &swiglu_split, py::arg("a"), py::arg("b"));
     m.def("snake_beta", &snake_beta, py::arg("x"), py::arg("alpha"), py::arg("inv_beta"));
     m.def("d2s_crop_add", &d2s_crop_add, py::arg("h"), py::arg("shortcut"), py::arg("bias"),
           py::arg("st"), py::arg("sf"), py::arg("t0"), py::arg("f0"));
     m.def("rms_norm_gated", &rms_norm_gated, py::arg("x"), py::arg("weight"), py::arg("z"),
           py::arg("eps") = 1e-6f);
+    m.def("rms_norm_rope_pe", &rms_norm_rope_pe, py::arg("x"), py::arg("weight"), py::arg("pe"),
+          py::arg("eps") = 1e-6f, py::arg("transpose_nh") = false, py::arg("out_f16") = false);
+    m.def("adaln_mod", &adaln_mod, py::arg("x"), py::arg("scale_prefix"), py::arg("scale_target"),
+          py::arg("prefix_len") = 0, py::arg("eps") = 1e-6f);
+    m.def("gated_residual", &gated_residual, py::arg("x"), py::arg("y"), py::arg("gate_prefix"),
+          py::arg("gate_target"), py::arg("prefix_len") = 0);
+    m.def("rms_norm_nchw", &rms_norm_nchw, py::arg("x"), py::arg("gamma"),
+          py::arg("eps") = 1e-12f, py::arg("silu") = false);
     m.def("fft_r2c_2d", &fft_r2c_2d, py::arg("a"),
           "2D real FFT (ortho rfft2): PT [C,H,W] -> PT [2C,Wf,H] block [Re|Im]");
     m.def("fft_c2r_2d", &fft_c2r_2d, py::arg("a"),

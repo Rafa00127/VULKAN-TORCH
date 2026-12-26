@@ -568,6 +568,7 @@ enum dmmv_wg_sizes {
 enum FaCodePath {
     FA_SCALAR,
     FA_COOPMAT1,
+    FA_COOPMAT1_FA2,
     FA_COOPMAT2,
 };
 
@@ -1008,6 +1009,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_beta_f32;
     vk_pipeline pipeline_d2s_crop_add_f32;
     vk_pipeline pipeline_rms_norm_gated_f32;
+    vk_pipeline pipeline_rms_norm_rope_pe_f32;
+    vk_pipeline pipeline_rms_norm_rope_pe_f16;
+    vk_pipeline pipeline_adaln_mod_f32;
+    vk_pipeline pipeline_gated_residual_f32;
+    vk_pipeline pipeline_rms_norm_nchw_f32;
     vk_pipeline pipeline_moe_group_topk_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
@@ -1779,6 +1785,35 @@ struct vk_op_rms_norm_gated_push_constants {
     uint32_t nrows;
     uint32_t dim;
     float eps;
+};
+
+struct vk_op_rms_norm_rope_pe_push_constants {
+    uint32_t N;
+    uint32_t H;
+    uint32_t dim;
+    float eps;
+    uint32_t transpose_nh;
+};
+
+struct vk_op_adaln_mod_push_constants {
+    uint32_t nrows;
+    uint32_t dim;
+    uint32_t prefix_len;
+    float eps;
+};
+
+struct vk_op_gated_residual_push_constants {
+    uint32_t total;
+    uint32_t dim;
+    uint32_t prefix_len;
+};
+
+struct vk_op_rms_norm_nchw_push_constants {
+    uint32_t N;
+    uint32_t C;
+    uint32_t HW;
+    float eps;
+    uint32_t do_silu;
 };
 
 struct vk_op_moe_group_topk_push_constants {
@@ -4505,6 +4540,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     if (device->coopmat1_fa_support) {
         CREATE_FA(GGML_TYPE_F32, f32, FA_COOPMAT1, _cm1)
         CREATE_FA(GGML_TYPE_F16, f16, FA_COOPMAT1, _cm1)
+        CREATE_FA(GGML_TYPE_F16, f16, FA_COOPMAT1_FA2, _cm1_fa2)
         CREATE_FA(GGML_TYPE_Q4_0, q4_0, FA_COOPMAT1, _cm1)
         CREATE_FA(GGML_TYPE_Q8_0, q8_0, FA_COOPMAT1, _cm1)
         CREATE_FA(GGML_TYPE_Q4_1, q4_1, FA_COOPMAT1, _cm1)
@@ -5878,6 +5914,13 @@ static void ggml_vk_load_shaders(vk_device& device) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_d2s_crop_add_f32, "d2s_crop_add_f32", d2s_crop_add_f32_len, d2s_crop_add_f32_data, "main", 4, sizeof(vk_op_d2s_crop_add_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_gated_f32, "rms_norm_gated_f32", rms_norm_gated_f32_len, rms_norm_gated_f32_data, "main", 4, sizeof(vk_op_rms_norm_gated_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_rope_pe_f32, "rms_norm_rope_pe_f32", rms_norm_rope_pe_f32_len, rms_norm_rope_pe_f32_data, "main", 4, sizeof(vk_op_rms_norm_rope_pe_push_constants), {1, 1, 1}, {}, 1);
+    if (device->fp16) {
+        ggml_vk_create_pipeline(device, device->pipeline_rms_norm_rope_pe_f16, "rms_norm_rope_pe_f16", rms_norm_rope_pe_f16_len, rms_norm_rope_pe_f16_data, "main", 4, sizeof(vk_op_rms_norm_rope_pe_push_constants), {1, 1, 1}, {}, 1);
+    }
+    ggml_vk_create_pipeline(device, device->pipeline_adaln_mod_f32, "adaln_mod_f32", adaln_mod_f32_len, adaln_mod_f32_data, "main", 4, sizeof(vk_op_adaln_mod_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_gated_residual_f32, "gated_residual_f32", gated_residual_f32_len, gated_residual_f32_data, "main", 5, sizeof(vk_op_gated_residual_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_nchw_f32, "rms_norm_nchw_f32", rms_norm_nchw_f32_len, rms_norm_nchw_f32_data, "main", 3, sizeof(vk_op_rms_norm_nchw_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_moe_group_topk_f32, "moe_group_topk_f32", moe_group_topk_f32_len, moe_group_topk_f32_data, "main", 2, sizeof(vk_op_moe_group_topk_push_constants), {64, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_pool2d_f32, "pool2d_f32", pool2d_f32_len, pool2d_f32_data, "main", 2, sizeof(vk_op_pool2d_push_constants), {512, 1, 1}, {}, 1);
@@ -10588,7 +10631,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         v_stride /= 4;
     }
 
-    const uint32_t alignment = tuning_params.block_cols;
+    uint32_t alignment = tuning_params.block_cols;
     bool aligned = (KV % alignment) == 0 &&
                    // the "aligned" shader variant will forcibly align strides, for performance
                    (q_stride & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
@@ -10605,6 +10648,27 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    // FlashAttention-2 style CoopMat1 fast path for wave64 GPUs (RDNA3):
+    // Br=64 (4 wave64 subgroups x 16 Q rows), Bc=32, <=13.5 KB LDS (2 wg/CU!), zero cross-subgroup barriers.
+    if (tuning_params.path == FA_COOPMAT1 &&
+        k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+        gqa_ratio == 1 && HSK == HSV && (HSK == 64 || HSK == 128) &&
+        N >= 64 && max_bias == 0.0f && logit_softcap == 0.0f && sinks == nullptr &&
+        ctx->device->subgroup_size == 64 && ctx->device->subgroup_shuffle &&
+        ctx->device->properties.limits.maxComputeSharedMemorySize >= 14336 &&
+        getenv("VT_VK_NO_FA2") == nullptr) {
+        tuning_params.path = FA_COOPMAT1_FA2;
+        tuning_params.block_rows = 64;
+        tuning_params.block_cols = 32;
+        tuning_params.row_split = 4;
+        tuning_params.workgroup_size = 256;
+        tuning_params.d_split = 8;
+        tuning_params.shmem_staging = false;
+        alignment = tuning_params.block_cols;
+        aligned = (KV % alignment) == 0 &&
+                  (q_stride & 7) == 0 && (k_stride & 7) == 0 && (v_stride & 7) == 0;
+    }
 
     if (logit_softcap != 0) {
         scale /= logit_softcap;
@@ -11492,6 +11556,29 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return ctx->device->pipeline_rms_norm_gated_f32;
         }
         return nullptr;
+    case GGML_OP_RMS_NORM_ROPE_PE:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_rms_norm_rope_pe_f32;
+        }
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16 && ctx->device->fp16) {
+            return ctx->device->pipeline_rms_norm_rope_pe_f16;
+        }
+        return nullptr;
+    case GGML_OP_ADALN_MOD:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_adaln_mod_f32;
+        }
+        return nullptr;
+    case GGML_OP_GATED_RESIDUAL:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_gated_residual_f32;
+        }
+        return nullptr;
+    case GGML_OP_RMS_NORM_NCHW:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_rms_norm_nchw_f32;
+        }
+        return nullptr;
     case GGML_OP_MOE_GROUP_TOPK:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
             return ctx->device->pipeline_moe_group_topk_f32;
@@ -11978,6 +12065,8 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             }
         } break;
     case GGML_OP_RMS_NORM_GATED:
+    case GGML_OP_RMS_NORM_ROPE_PE:
+    case GGML_OP_ADALN_MOD:
         {
             const uint32_t nrows = static_cast<uint32_t>(ggml_nelements(dst) / dst->ne[0]);
             if (nrows > 262144) {
@@ -11986,6 +12075,29 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
                 elements = { 512, CEIL_DIV(nrows, 512), 1 };
             } else {
                 elements = { nrows, 1, 1 };
+            }
+        } break;
+    case GGML_OP_GATED_RESIDUAL:
+        {
+            const uint32_t nwg = CEIL_DIV(static_cast<uint32_t>(ggml_nelements(dst)), 256u);
+            if (nwg > 262144) {
+                elements = { 512, 512, CEIL_DIV(nwg, 262144) };
+            } else if (nwg > 512) {
+                elements = { 512, CEIL_DIV(nwg, 512), 1 };
+            } else {
+                elements = { nwg, 1, 1 };
+            }
+        } break;
+    case GGML_OP_RMS_NORM_NCHW:
+        {
+            const uint32_t total_pix = static_cast<uint32_t>(dst->ne[0] * dst->ne[1] * dst->ne[3]);
+            const uint32_t nwg = CEIL_DIV(total_pix, 256u);
+            if (nwg > 262144) {
+                elements = { 512, 512, CEIL_DIV(nwg, 262144) };
+            } else if (nwg > 512) {
+                elements = { 512, CEIL_DIV(nwg, 512), 1 };
+            } else {
+                elements = { nwg, 1, 1 };
             }
         } break;
     case GGML_OP_MOE_GROUP_TOPK:
@@ -14316,6 +14428,49 @@ static void ggml_vk_rms_norm_gated(ggml_backend_vk_context * ctx, vk_context& su
     ggml_vk_op_f32<vk_op_rms_norm_gated_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_RMS_NORM_GATED, std::move(p));
 }
 
+static void ggml_vk_rms_norm_rope_pe(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    vk_op_rms_norm_rope_pe_push_constants p{};
+    p.N            = static_cast<uint32_t>(src0->ne[2]);
+    p.H            = static_cast<uint32_t>(src0->ne[1]);
+    p.dim          = static_cast<uint32_t>(src0->ne[0]);
+    p.eps          = eps;
+    p.transpose_nh = static_cast<uint32_t>(dst->op_params[1]);
+    ggml_vk_op_f32<vk_op_rms_norm_rope_pe_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_RMS_NORM_ROPE_PE, std::move(p));
+}
+
+static void ggml_vk_adaln_mod(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst) {
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    vk_op_adaln_mod_push_constants p{};
+    p.nrows      = static_cast<uint32_t>(ggml_nelements(dst) / dst->ne[0]);
+    p.dim        = static_cast<uint32_t>(dst->ne[0]);
+    p.prefix_len = static_cast<uint32_t>(dst->op_params[1]);
+    p.eps        = eps;
+    ggml_vk_op_f32<vk_op_adaln_mod_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_ADALN_MOD, std::move(p));
+}
+
+static void ggml_vk_gated_residual(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    vk_op_gated_residual_push_constants p{};
+    p.total      = static_cast<uint32_t>(ggml_nelements(dst));
+    p.dim        = static_cast<uint32_t>(dst->ne[0]);
+    p.prefix_len = static_cast<uint32_t>(dst->op_params[0]);
+    ggml_vk_op_f32<vk_op_gated_residual_push_constants>(ctx, subctx, src0, src1, src2, src3, dst, GGML_OP_GATED_RESIDUAL, std::move(p));
+}
+
+static void ggml_vk_rms_norm_nchw(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    float eps = 1e-12f;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    vk_op_rms_norm_nchw_push_constants p{};
+    p.N       = static_cast<uint32_t>(dst->ne[3]);
+    p.C       = static_cast<uint32_t>(dst->ne[2]);
+    p.HW      = static_cast<uint32_t>(dst->ne[0] * dst->ne[1]);
+    p.eps     = eps;
+    p.do_silu = static_cast<uint32_t>(dst->op_params[1]);
+    ggml_vk_op_f32<vk_op_rms_norm_nchw_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM_NCHW, std::move(p));
+}
+
 static void ggml_vk_moe_group_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     const int32_t * op_p = dst->op_params;
     vk_op_moe_group_topk_push_constants p{};
@@ -16074,6 +16229,22 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
         break;
     case GGML_OP_RMS_NORM_GATED:
         ggml_vk_rms_norm_gated(ctx, compute_ctx, src0, src1, src2, node);
+
+        break;
+    case GGML_OP_RMS_NORM_ROPE_PE:
+        ggml_vk_rms_norm_rope_pe(ctx, compute_ctx, src0, src1, src2, node);
+
+        break;
+    case GGML_OP_ADALN_MOD:
+        ggml_vk_adaln_mod(ctx, compute_ctx, src0, src1, src2, node);
+
+        break;
+    case GGML_OP_GATED_RESIDUAL:
+        ggml_vk_gated_residual(ctx, compute_ctx, src0, src1, src2, src3, node);
+
+        break;
+    case GGML_OP_RMS_NORM_NCHW:
+        ggml_vk_rms_norm_nchw(ctx, compute_ctx, src0, src1, node);
 
         break;
     case GGML_OP_MOE_GROUP_TOPK:
@@ -19222,7 +19393,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return op->src[0]->type == op->src[1]->type && op->src[0]->type == op->type &&
                    (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_I32);
         case GGML_OP_CONCAT:
-            return ggml_type_size(op->src[0]->type) == ggml_type_size(GGML_TYPE_F32);
+            return op->src[0]->type == GGML_TYPE_F32 ||
+                   op->src[0]->type == GGML_TYPE_I32 ||
+                   (op->src[0]->type == GGML_TYPE_F16 && device->fp16);
         case GGML_OP_ADD1:
             return (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32)
                 || (op->src[0]->type == GGML_TYPE_F16 && op->src[1]->type == GGML_TYPE_F32)
@@ -19369,6 +19542,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_SNAKE_BETA:
         case GGML_OP_D2S_CROP_ADD:
         case GGML_OP_RMS_NORM_GATED:
+        case GGML_OP_ADALN_MOD:
             return op->src[0]->type == GGML_TYPE_F32 &&
                    op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[2]->type == GGML_TYPE_F32 &&
@@ -19376,6 +19550,33 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                    ggml_is_contiguous(op->src[0]) &&
                    ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_RMS_NORM_ROPE_PE:
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && device->fp16)) &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_GATED_RESIDUAL:
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   op->src[3]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
+                   ggml_is_contiguous(op->src[2]) &&
+                   ggml_is_contiguous(op->src[3]) &&
+                   ggml_is_contiguous(op);
+        case GGML_OP_RMS_NORM_NCHW:
+            return op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]) &&
                    ggml_is_contiguous(op);
         case GGML_OP_MOE_GROUP_TOPK:
             return op->src[0]->type == GGML_TYPE_F32 &&

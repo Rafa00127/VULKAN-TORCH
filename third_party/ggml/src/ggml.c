@@ -1092,9 +1092,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "MOE_GROUP_TOPK",
     "FFT_R2C",
     "FFT_C2R",
+    "RMS_NORM_ROPE_PE",
+    "ADALN_MOD",
+    "GATED_RESIDUAL",
+    "RMS_NORM_NCHW",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,9 +1220,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "moe_group_topk(scores)",
     "fft_r2c_2d(x)",
     "fft_c2r_2d(x)",
+    "rms_norm_rope_pe(x, w, pe)",
+    "adaln_mod(x, sp, st)",
+    "gated_residual(x, y, gp, gt)",
+    "rms_norm_nchw(x, g)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4753,6 +4761,142 @@ struct ggml_tensor * ggml_rms_norm_gated(
     result->src[0] = x;
     result->src[1] = weight;
     result->src[2] = z;
+
+    return result;
+}
+
+// ggml_rms_norm_rope_pe
+
+struct ggml_tensor * ggml_rms_norm_rope_pe(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * pe,
+        float                 eps,
+        bool                  transpose_nh,
+        bool                  out_f16) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(weight));
+    GGML_ASSERT(ggml_is_contiguous(pe));
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(pe->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[3] == 1);
+    GGML_ASSERT((x->ne[0] & 1) == 0);
+    GGML_ASSERT(weight->ne[0] == x->ne[0]);
+    GGML_ASSERT(pe->ne[0] == 2 && pe->ne[1] == x->ne[0] / 2 && pe->ne[2] == x->ne[2]);
+
+    const int64_t D = x->ne[0];
+    const int64_t H = x->ne[1];
+    const int64_t N = x->ne[2];
+    int64_t ne[GGML_MAX_DIMS] = { D, transpose_nh ? N : H, transpose_nh ? H : N, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, out_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, GGML_MAX_DIMS, ne);
+    ggml_format_name(result, "%s (rms_norm_rope_pe)", x->name);
+
+    int32_t params[2];
+    memcpy(&params[0], &eps, sizeof(float));
+    params[1] = transpose_nh ? 1 : 0;
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_RMS_NORM_ROPE_PE;
+    result->src[0] = x;
+    result->src[1] = weight;
+    result->src[2] = pe;
+
+    return result;
+}
+
+// ggml_adaln_mod
+
+struct ggml_tensor * ggml_adaln_mod(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * scale_prefix,
+        struct ggml_tensor  * scale_target,
+        int32_t               prefix_len,
+        float                 eps) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(scale_prefix));
+    GGML_ASSERT(ggml_is_contiguous(scale_target));
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_prefix->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_target->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_prefix->ne[0] == x->ne[0]);
+    GGML_ASSERT(scale_target->ne[0] == x->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    ggml_format_name(result, "%s (adaln_mod)", x->name);
+
+    int32_t params[2];
+    memcpy(&params[0], &eps, sizeof(float));
+    params[1] = prefix_len;
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_ADALN_MOD;
+    result->src[0] = x;
+    result->src[1] = scale_prefix;
+    result->src[2] = scale_target;
+
+    return result;
+}
+
+// ggml_gated_residual
+
+struct ggml_tensor * ggml_gated_residual(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * y,
+        struct ggml_tensor  * gate_prefix,
+        struct ggml_tensor  * gate_target,
+        int32_t               prefix_len) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(y));
+    GGML_ASSERT(ggml_is_contiguous(gate_prefix));
+    GGML_ASSERT(ggml_is_contiguous(gate_target));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && y->type == GGML_TYPE_F32);
+    GGML_ASSERT(gate_prefix->type == GGML_TYPE_F32 && gate_target->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nelements(x) == ggml_nelements(y));
+    GGML_ASSERT(gate_prefix->ne[0] == x->ne[0] && gate_target->ne[0] == x->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    ggml_format_name(result, "%s (gated_residual)", x->name);
+
+    ggml_set_op_params(result, &prefix_len, sizeof(prefix_len));
+
+    result->op     = GGML_OP_GATED_RESIDUAL;
+    result->src[0] = x;
+    result->src[1] = y;
+    result->src[2] = gate_prefix;
+    result->src[3] = gate_target;
+
+    return result;
+}
+
+// ggml_rms_norm_nchw
+
+struct ggml_tensor * ggml_rms_norm_nchw(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * gamma,
+        float                 eps,
+        bool                  silu) {
+    GGML_ASSERT(ggml_is_contiguous(x));
+    GGML_ASSERT(ggml_is_contiguous(gamma));
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32);
+    GGML_ASSERT(gamma->ne[0] == x->ne[2]);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    ggml_format_name(result, "%s (rms_norm_nchw)", x->name);
+
+    int32_t params[2];
+    memcpy(&params[0], &eps, sizeof(float));
+    params[1] = silu ? 1 : 0;
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_RMS_NORM_NCHW;
+    result->src[0] = x;
+    result->src[1] = gamma;
 
     return result;
 }

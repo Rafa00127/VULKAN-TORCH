@@ -1,0 +1,35 @@
+#version 450
+
+// gated_residual: fused x + y * gate with dual prefix/target gate selection:
+//   rows [0 .. prefix_len-1] use gate_prefix, rows [prefix_len .. nrows-1] use gate_target.
+//
+// Binding 0: x           (F32, nrows * D contiguous)
+// Binding 1: y           (F32, nrows * D contiguous)
+// Binding 2: gate_prefix (F32, D contiguous)
+// Binding 3: gate_target (F32, D contiguous)
+// Binding 4: dst         (F32, nrows * D contiguous)
+
+layout (binding = 0) readonly  buffer X  { float data_x[];  };
+layout (binding = 1) readonly  buffer Y  { float data_y[];  };
+layout (binding = 2) readonly  buffer GP { float data_gp[]; };
+layout (binding = 3) readonly  buffer GT { float data_gt[]; };
+layout (binding = 4) writeonly buffer D  { float data_d[];  };
+
+layout (push_constant) uniform parameter {
+    uint total;
+    uint dim;
+    uint prefix_len;
+} p;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = (gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x) * 256u
+                   + gl_LocalInvocationID.x;
+    if (idx >= p.total) return;
+
+    const uint row = idx / p.dim;
+    const uint col = idx - row * p.dim;
+    const float g = (row < p.prefix_len) ? data_gp[col] : data_gt[col];
+    data_d[idx] = data_x[idx] + data_y[idx] * g;
+}
