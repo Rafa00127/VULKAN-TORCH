@@ -59,7 +59,8 @@ Graph::Graph(Runtime& rt, Device dev, size_t max_nodes)
 Graph::Graph(Stream& s, size_t max_nodes) : Graph(s, s.gpu(), max_nodes) {}
 
 Graph::Graph(Stream& s, Device dev, size_t max_nodes)
-    : backend_(dev.backend()), sched_(s.sched()), state_(s.state()), device_(dev) {
+    : backend_(s.gpu().backend()), sched_(s.sched()), state_(s.state()), device_(s.gpu()) {
+    (void)dev;
     const size_t bytes = ggml_tensor_overhead() * max_nodes +
                          ggml_graph_overhead_custom(max_nodes, false);
     owned_meta_.resize(bytes);

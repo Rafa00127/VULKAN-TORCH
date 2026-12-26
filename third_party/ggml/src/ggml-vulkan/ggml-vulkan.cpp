@@ -2797,7 +2797,6 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
         throw e;
     }
-    pipeline->compiled = true;
     device->pipeline_cache_dirty.store(true, std::memory_order_relaxed);
 
     if (vk_instance.debug_utils_support) {
@@ -2847,10 +2846,10 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         }
     }
 
-    device->all_pipelines.push_back(pipeline);
-
     {
         std::lock_guard<std::mutex> guard(compile_count_mutex);
+        device->all_pipelines.push_back(pipeline);
+        pipeline->compiled.store(true, std::memory_order_release);
         assert(compile_count > 0);
         compile_count--;
     }
@@ -2869,9 +2868,12 @@ static void ggml_vk_destroy_pipeline(vk::Device& device, vk_pipeline& pipeline) 
 static void ggml_pipeline_request_descriptor_sets(ggml_backend_vk_context *ctx, vk_pipeline& pipeline, uint32_t n) {
     VK_LOG_DEBUG("ggml_pipeline_request_descriptor_sets(" << pipeline->name << ", " << n << ")");
     ctx->pipeline_descriptor_set_requirements += n;
-    if (!pipeline->compiled) {
-        pipeline->needed = true;
-        ggml_vk_load_shaders(ctx->device);
+    if (!pipeline->compiled.load(std::memory_order_acquire)) {
+        std::lock_guard<std::recursive_mutex> guard(ctx->device->mutex);
+        if (!pipeline->compiled.load(std::memory_order_relaxed)) {
+            pipeline->needed = true;
+            ggml_vk_load_shaders(ctx->device);
+        }
     }
     ggml_pipeline_allocate_descriptor_sets(ctx);
 }

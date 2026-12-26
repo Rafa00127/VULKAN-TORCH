@@ -394,7 +394,9 @@ class BubbleSeg:
 
     def __init__(self, rt=None, device=None, model_path=None, *, stream=None, shared_weights=None):
         self.rt = stream or rt or mt.Runtime()
-        self.dev = device or self.rt.gpu()
+        # Always bind Device to the stream's own backend when a stream is given so
+        # Graph(self.rt, self.dev) never submits on the parent Runtime's queue.
+        self.dev = stream.gpu() if stream is not None else (device or self.rt.gpu())
         if shared_weights is not None:
             self.w = shared_weights
         else:

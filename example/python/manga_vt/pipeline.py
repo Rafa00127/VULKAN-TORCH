@@ -279,7 +279,8 @@ class MangaTranslator:
             import os
             stream = self.rt.create_stream() if hasattr(self.rt, "create_stream") else None
             self._bubbles = BubbleSeg(
-                rt=self.rt, device=self.dev, stream=stream,
+                rt=self.rt, device=(stream.gpu() if stream is not None else self.dev),
+                stream=stream,
                 model_path=os.path.join(self.model_dir, _paths.BUBBLE_GGUF))
         return self._bubbles
 
