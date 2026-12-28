@@ -212,7 +212,7 @@ class QwenImage21DiT:
             # Plan tensor items in file order for sequential reads, grouped into <= 1 GiB GPU arenas
             items = []
             for k, info in sorted(hdr.items(), key=lambda kv: kv[1]["data_offsets"][0]):
-                if k.endswith(".comfy_quant"):
+                if k.endswith(".comfy_quant") or k.endswith(".comfy_attention.config"):
                     continue
                 dt = info["dtype"]
                 shape = list(info["shape"])

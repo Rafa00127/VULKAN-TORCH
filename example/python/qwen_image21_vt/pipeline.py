@@ -8,7 +8,7 @@ import gc
 import math
 import os
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image
 import vulkantorch as vt
@@ -16,6 +16,13 @@ import vulkantorch as vt
 from .vae import QwenImage21VAE, process_latent_in, process_latent_out
 from .text_encoder import Qwen3VLEncoder
 from .dit import QwenImage21DiT
+
+
+# Official distilled 8-step sigma schedule for Qwen-Image-2.1-Turbo (Euler, CFG=1.0)
+TURBO_SIGMAS_8 = np.array(
+    [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.0],
+    dtype=np.float32,
+)
 
 
 def flux_time_shift(mu: float, t: np.ndarray) -> np.ndarray:
@@ -69,15 +76,30 @@ def resize_ref_image(pil_img: Image.Image, resolution: int = 1024) -> Tuple[np.n
     return img_vae, img_vl, width, height
 
 
-def resolve_default_paths(models_dir: str, prefer_int8: bool = True) -> Tuple[str, str, str, str]:
+def resolve_default_paths(
+    models_dir: str, prefer_int8: bool = True, turbo: bool = True
+) -> Tuple[str, str, str, str]:
     """Locate default Qwen-Image 2.1 model files inside a models directory.
 
-    Prefers `qwen_image_2.1_int8_convrot.safetensors` (native SINT8 CoopMat1, ~1.25s/step)
-    when present and `prefer_int8=True`, falling back to `qwen_image_2.1-Q8_0.gguf`.
+    Defaults to `qwen_image_2.1_turbo_int8_convrot.safetensors` (8-step distilled Turbo,
+    native SINT8 CoopMat1) when present and `turbo=True`, falling back to Base
+    `qwen_image_2.1_int8_convrot.safetensors` or `qwen_image_2.1-Q8_0.gguf`.
     """
-    dit_i8 = os.path.join(models_dir, "diffusion_models", "qwen_image_2.1_int8_convrot.safetensors")
-    dit_q8 = os.path.join(models_dir, "diffusion_models", "qwen_image_2.1-Q8_0.gguf")
-    dit = dit_i8 if (prefer_int8 and os.path.isfile(dit_i8)) else dit_q8
+    dm_dir = os.path.join(models_dir, "diffusion_models")
+    dit_i8 = os.path.join(dm_dir, "qwen_image_2.1_int8_convrot.safetensors")
+    dit_q8 = os.path.join(dm_dir, "qwen_image_2.1-Q8_0.gguf")
+    base_dit = dit_i8 if (prefer_int8 and os.path.isfile(dit_i8)) else dit_q8
+    if turbo:
+        dit_t_i8 = os.path.join(dm_dir, "qwen_image_2.1_turbo_int8_convrot.safetensors")
+        dit_t_bf = os.path.join(dm_dir, "qwen_image_2.1_turbo_bf16.safetensors")
+        if prefer_int8 and os.path.isfile(dit_t_i8):
+            dit = dit_t_i8
+        elif os.path.isfile(dit_t_bf):
+            dit = dit_t_bf
+        else:
+            dit = base_dit
+    else:
+        dit = base_dit
     llm = os.path.join(models_dir, "text_encoders", "Qwen3VL-8B-Instruct-Q4_K_M.gguf")
     mmproj = os.path.join(models_dir, "text_encoders", "mmproj-Qwen3VL-8B-Instruct-F16.gguf")
     vae = os.path.join(models_dir, "vae", "qwen_image_2.1_vae_bf16.safetensors")
@@ -99,6 +121,7 @@ class QwenImage21Pipeline:
         keep_te_loaded: bool = False,
     ):
         self.dit_path = dit_path
+        self.is_turbo = "turbo" in os.path.basename(dit_path).lower()
         self.llm_path = llm_path
         self.mmproj_path = mmproj_path
         self.vae_path = vae_path
@@ -112,8 +135,8 @@ class QwenImage21Pipeline:
         self._dit: Optional[QwenImage21DiT] = None
 
     @classmethod
-    def from_models_dir(cls, models_dir: str, **kwargs) -> "QwenImage21Pipeline":
-        dit, llm, mmproj, vae = resolve_default_paths(models_dir)
+    def from_models_dir(cls, models_dir: str, turbo: bool = True, **kwargs) -> "QwenImage21Pipeline":
+        dit, llm, mmproj, vae = resolve_default_paths(models_dir, turbo=turbo)
         return cls(dit, llm, mmproj, vae, **kwargs)
 
     def _ensure_vae(self) -> QwenImage21VAE:
@@ -149,10 +172,11 @@ class QwenImage21Pipeline:
         resolution: int = 1024,
         width: Optional[int] = None,
         height: Optional[int] = None,
-        steps: int = 25,
+        steps: Optional[int] = None,
         cfg: float = 1.0,
         seed: int = 42,
         shift: float = 0.69,
+        sigmas: Optional[Sequence[float]] = None,
         cache_mode: str = "none",
         cache_interval: int = 2,
         cache_order: int = 2,
@@ -233,7 +257,19 @@ class QwenImage21Pipeline:
         rng = np.random.default_rng(int(seed) & 0xFFFFFFFFFFFFFFFF)
         x = rng.standard_normal((1, 64, lh, lw)).astype(np.float32)
 
-        sigmas = simple_flux_sigmas(steps, shift=shift)
+        if sigmas is not None:
+            sigmas_arr = np.asarray(sigmas, dtype=np.float32)
+            if sigmas_arr[-1] != 0.0:
+                sigmas_arr = np.append(sigmas_arr, np.float32(0.0))
+            steps = len(sigmas_arr) - 1
+        else:
+            if steps is None:
+                steps = 8 if self.is_turbo else 25
+            if self.is_turbo and steps == 8:
+                sigmas_arr = TURBO_SIGMAS_8
+            else:
+                sigmas_arr = simple_flux_sigmas(steps, shift=shift)
+        sigmas = sigmas_arr
 
         # TaylorSeer history of (sigma, v) for Newton divided-difference velocity forecasting
         taylor_hist: List[Tuple[float, np.ndarray]] = []

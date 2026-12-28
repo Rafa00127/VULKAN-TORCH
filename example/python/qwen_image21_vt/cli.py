@@ -27,7 +27,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="Qwen-Image 2.1 (T2I & Image Edit) on VulkanTorch")
     p.add_argument("--models-dir", default=r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models",
                    help="Root models dir containing diffusion_models/, text_encoders/, vae/")
-    p.add_argument("--dit", default=None, help="Override path to qwen_image_2.1 GGUF")
+    p.add_argument("--dit", default=None, help="Override path to qwen_image_2.1 DiT (.safetensors or .gguf)")
+    p.add_argument("--turbo", action="store_true", help="Use Qwen-Image-2.1-Turbo 8-step model (default when present)")
+    p.add_argument("--base", action="store_true", help="Force Qwen-Image-2.1 Base 25-step model instead of Turbo")
     p.add_argument("--llm", default=None, help="Override path to Qwen3VL-8B GGUF")
     p.add_argument("--mmproj", default=None, help="Override path to mmproj-Qwen3VL-8B GGUF")
     p.add_argument("--vae", default=None, help="Override path to qwen_image_2.1_vae safetensors")
@@ -38,7 +40,8 @@ def main(argv=None):
                    help="Target ref image area resolution (multiple of 32; 0 = keep original rounded to 32)")
     p.add_argument("--width", type=int, default=None, help="Custom output width (multiple of 32)")
     p.add_argument("--height", type=int, default=None, help="Custom output height (multiple of 32)")
-    p.add_argument("--steps", type=int, default=25, help="Euler sampling steps (default 25)")
+    p.add_argument("--steps", type=int, default=None, help="Euler sampling steps (default: 8 for Turbo, 25 for Base)")
+    p.add_argument("--sigmas", default=None, help="Optional comma-separated manual sigmas (overrides --steps/--shift)")
     p.add_argument("--cfg", type=float, default=1.0, help="CFG scale (default 1.0)")
     p.add_argument("--shift", type=float, default=0.69, help="Flux time shift mu (default 0.69)")
     p.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -55,11 +58,13 @@ def main(argv=None):
     p.add_argument("--out", required=True, help="Output PNG/JPG path")
     args = p.parse_args(argv)
 
-    dit_d, llm_d, mmp_d, vae_d = resolve_default_paths(args.models_dir)
+    use_turbo = True if args.turbo else (not args.base)
+    dit_d, llm_d, mmp_d, vae_d = resolve_default_paths(args.models_dir, turbo=use_turbo)
     dit_path = args.dit or dit_d
     llm_path = args.llm or llm_d
     mmproj_path = args.mmproj or (mmp_d if os.path.isfile(mmp_d) else None)
     vae_path = args.vae or vae_d
+    manual_sigmas = [float(x) for x in args.sigmas.split(",") if x.strip()] if args.sigmas else None
 
     ref_imgs = [Image.open(path) for path in args.image]
     pipe = QwenImage21Pipeline(
@@ -86,6 +91,7 @@ def main(argv=None):
         cfg=args.cfg,
         seed=args.seed,
         shift=args.shift,
+        sigmas=manual_sigmas,
         cache_mode=args.cache,
         cache_interval=args.cache_interval,
         cache_order=args.cache_order,

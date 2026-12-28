@@ -409,12 +409,19 @@ def verify_and_edit_tile(
     attempts = 0
 
     import time
+    is_turbo = bool(getattr(pipe, "is_turbo", False))
     for attempt in range(max_retries + 1):
         attempts = attempt + 1
-        # Attempt 0: fast FBCache 0.18; retries: exact 25 steps (`cache=none`), new seed.
+        # Turbo: exact 8-step distilled schedule (`cache=none`, ~2.5-3.5s/tile), retries change seed.
+        # Base: attempt 0 uses fast FBCache 0.18; retries use exact 25 steps (`cache=none`), new seed.
         # Keep the same resolution on retries: >=576 px saturates 24 GB VRAM and slows
         # generation down ~10x, making retries far more expensive than they are worth.
-        use_cache = "fbcache" if attempt == 0 else "none"
+        if is_turbo:
+            use_cache = "none"
+            n_steps = 8
+        else:
+            use_cache = "fbcache" if attempt == 0 else "none"
+            n_steps = 25
         res = tile.tile_resolution
         cur_seed = seed + attempt * 101
 
@@ -423,7 +430,7 @@ def verify_and_edit_tile(
             prompt=tile.prompt,
             images=[crop],
             resolution=res,
-            steps=25,
+            steps=n_steps,
             cfg=1.0,
             seed=cur_seed,
             cache_mode=use_cache,
@@ -690,6 +697,7 @@ def translate_page_tiled(
     tile_resolution: int = 512,
     seed: int = 42,
     models_dir: str = r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models",
+    turbo: bool = True,
     fa_f16acc: bool = True,
     verbose: bool = True,
 ) -> Tuple[Image.Image, dict]:
@@ -745,7 +753,7 @@ def translate_page_tiled(
     if tiles:
         own_pipe = pipe is None
         if own_pipe:
-            dit_p, llm_p, mmp_p, vae_p = resolve_default_paths(models_dir)
+            dit_p, llm_p, mmp_p, vae_p = resolve_default_paths(models_dir, turbo=turbo)
             pipe = QwenImage21Pipeline(
                 dit_p, llm_p, mmp_p, vae_p,
                 f32acc=True, fa_f16acc=fa_f16acc, keep_te_loaded=True,
@@ -810,6 +818,8 @@ def main(argv=None):
                    help="JSON file mapping source Japanese line -> Chinese line (or block id -> [lines])")
     p.add_argument("--models-dir", default=r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models",
                    help="Qwen-Image 2.1 models root directory")
+    p.add_argument("--turbo", action="store_true", help="Use Qwen-Image-2.1-Turbo 8-step model (default)")
+    p.add_argument("--base", action="store_true", help="Force Qwen-Image-2.1 Base 25-step model instead of Turbo")
     p.add_argument("--tile-res", type=int, default=512, help="Max tile resolution (default 512)")
     p.add_argument("--no-verify", action="store_true", help="Disable PaddleOCR-VL auto-verify/retry")
     p.add_argument("--min-acc", type=float, default=0.92, help="Min char accuracy before retry (default 0.92)")
@@ -842,6 +852,7 @@ def main(argv=None):
     with open(args.trans_json, "r", encoding="utf-8") as f:
         translations = json.load(f)
 
+    use_turbo = True if args.turbo else (not args.base)
     out_img, stats = translate_page_tiled(
         orig,
         translations=translations,
@@ -853,6 +864,7 @@ def main(argv=None):
         tile_resolution=args.tile_res,
         seed=args.seed,
         models_dir=args.models_dir,
+        turbo=use_turbo,
         fa_f16acc=True,
         verbose=True,
     )
