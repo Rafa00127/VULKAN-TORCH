@@ -410,12 +410,19 @@ def _color_match_and_blend(
     ring[ly0:ly1, lx0:lx1] = False
     ed_adj = ed_arr.copy()
     if int(ring.sum()) >= 64:
-        orig_med = np.median(orig_patch[ring], axis=0)
-        edit_med = np.median(ed_adj[ring], axis=0)
-        dc = np.clip(orig_med - edit_med, -12.0, 12.0)
-        ed_adj = np.clip(ed_adj + dc[None, None, :], 0.0, 255.0)
-        if float(orig_med.min()) >= 252.0:
-            near_white = (ed_adj[:, :, 0] >= 244.0) & (ed_adj[:, :, 1] >= 244.0) & (ed_adj[:, :, 2] >= 244.0)
+        orig_r = orig_patch[ring]
+        edit_r = ed_adj[ring]
+        # Compute per-channel DC offset from pixel-wise differences on matched ring pixels
+        # (prevents bimodal hair+white rings from shifting median by -12 and greying white paper!)
+        diff = orig_r - edit_r
+        good = np.max(np.abs(diff), axis=-1) < 20.0
+        if int(good.sum()) >= 32:
+            dc = np.clip(np.median(diff[good], axis=0), -8.0, 8.0)
+            ed_adj = np.clip(ed_adj + dc[None, None, :], 0.0, 255.0)
+        # Snap near-white paper pixels to pure 255 whenever >=25% of the ring is pure white paper
+        white_frac = float(np.mean(np.min(orig_r, axis=-1) >= 252.0))
+        if white_frac >= 0.25:
+            near_white = (ed_adj[:, :, 0] >= 245.0) & (ed_adj[:, :, 1] >= 245.0) & (ed_adj[:, :, 2] >= 245.0)
             ed_adj[near_white] = 255.0
 
     alpha = _make_box_mask(
