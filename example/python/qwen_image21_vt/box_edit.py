@@ -323,18 +323,26 @@ def _make_box_mask(
     img_h: int,
     mask_pad: int = 8,
     feather: int = 8,
+    poly: Optional[Sequence[Sequence[float]]] = None,
 ) -> np.ndarray:
-    """Build tight [crop_h, crop_w, 1] alpha mask covering ONLY text_box + mask_pad."""
+    """Build tight [crop_h, crop_w, 1] alpha mask covering ONLY text_box (+mask_pad) or polygon `poly`."""
     cx0, cy0, cx1, cy1 = crop_box
-    bx0, by0, bx1, by1 = [int(v) for v in text_box]
-    lx0 = max(0, bx0 - cx0 - mask_pad)
-    ly0 = max(0, by0 - cy0 - mask_pad)
-    lx1 = min(crop_w, bx1 - cx0 + mask_pad)
-    ly1 = min(crop_h, by1 - cy0 + mask_pad)
-
     mask = np.zeros((crop_h, crop_w), dtype=np.float32)
-    if lx1 > lx0 and ly1 > ly0:
-        mask[ly0:ly1, lx0:lx1] = 1.0
+
+    if poly and len(poly) >= 3:
+        pts = np.array([[int(round(pt[0] - cx0)), int(round(pt[1] - cy0))] for pt in poly], dtype=np.int32)
+        cv2.fillPoly(mask, [pts], 1.0)
+        if mask_pad > 0:
+            k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mask_pad * 2 + 1, mask_pad * 2 + 1))
+            mask = cv2.dilate(mask, k_dil)
+    else:
+        bx0, by0, bx1, by1 = [int(v) for v in text_box]
+        lx0 = max(0, bx0 - cx0 - mask_pad)
+        ly0 = max(0, by0 - cy0 - mask_pad)
+        lx1 = min(crop_w, bx1 - cx0 + mask_pad)
+        ly1 = min(crop_h, by1 - cy0 + mask_pad)
+        if lx1 > lx0 and ly1 > ly0:
+            mask[ly0:ly1, lx0:lx1] = 1.0
 
     # Keep interior crop edges smooth so no hard boundary ever appears
     border = min(max(2, feather), crop_w // 6, crop_h // 6)
@@ -353,6 +361,68 @@ def _make_box_mask(
         k = (feather // 2) * 2 + 1
         mask = cv2.GaussianBlur(mask, (k, k), 0)
     return mask[:, :, None]
+
+
+def _find_box_overlaps(boxes: List[dict]) -> List[dict]:
+    """Detect any intersecting enabled red boxes (which can overwrite each other on stitch)."""
+    active = [b for b in boxes if b.get("enabled", True)]
+    overlaps = []
+    for i in range(len(active)):
+        a = active[i]
+        ax0, ay0, ax1, ay1 = a["box"]
+        for j in range(i + 1, len(active)):
+            b = active[j]
+            bx0, by0, bx1, by1 = b["box"]
+            ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+            ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+            if ix1 - ix0 > 4 and iy1 - iy0 > 4:
+                overlaps.append({
+                    "a": a["id"],
+                    "b": b["id"],
+                    "inter": [ix0, iy0, ix1, iy1],
+                    "hint": (
+                        f"{a['id']} 与 {b['id']} 红框重叠 {(ix1-ix0)}x{(iy1-iy0)}px！"
+                        "同句/同风格请合框；若斜排异风格紧邻，请收紧边界、用 poly 多边形遮罩，或渲染后用 patch 精修重叠区。"
+                    ),
+                })
+    return overlaps
+
+
+def _color_match_and_blend(
+    canvas: np.ndarray,
+    ed_arr: np.ndarray,
+    crop_box: Tuple[int, int, int, int],
+    text_box: Sequence[int],
+    img_w: int,
+    img_h: int,
+    mask_pad: int = 8,
+    feather: int = 8,
+    poly: Optional[Sequence[Sequence[float]]] = None,
+) -> None:
+    """In-place border-ring color/white match + feathered alpha composite onto canvas."""
+    cx0, cy0, cx1, cy1 = crop_box
+    cw, ch = cx1 - cx0, cy1 - cy0
+    orig_patch = canvas[cy0:cy1, cx0:cx1]
+    bx0, by0, bx1, by1 = [int(v) for v in text_box]
+    lx0, ly0 = max(0, bx0 - cx0 - mask_pad), max(0, by0 - cy0 - mask_pad)
+    lx1, ly1 = min(cw, bx1 - cx0 + mask_pad), min(ch, by1 - cy0 + mask_pad)
+    ring = np.ones((ch, cw), dtype=bool)
+    ring[ly0:ly1, lx0:lx1] = False
+    ed_adj = ed_arr.copy()
+    if int(ring.sum()) >= 64:
+        orig_med = np.median(orig_patch[ring], axis=0)
+        edit_med = np.median(ed_adj[ring], axis=0)
+        dc = np.clip(orig_med - edit_med, -12.0, 12.0)
+        ed_adj = np.clip(ed_adj + dc[None, None, :], 0.0, 255.0)
+        if float(orig_med.min()) >= 252.0:
+            near_white = (ed_adj[:, :, 0] >= 244.0) & (ed_adj[:, :, 1] >= 244.0) & (ed_adj[:, :, 2] >= 244.0)
+            ed_adj[near_white] = 255.0
+
+    alpha = _make_box_mask(
+        cw, ch, crop_box, text_box, img_w, img_h,
+        mask_pad=mask_pad, feather=feather, poly=poly,
+    )
+    canvas[cy0:cy1, cx0:cx1] = orig_patch * (1.0 - alpha) + ed_adj * alpha
 
 
 # ---------------------------------------------------------------------------
@@ -433,12 +503,24 @@ def render_confirm_images(
         x0, y0, x1, y1 = b["box"]
         crop_box = _compute_crop_box(b["box"], img_w, img_h, int(b.get("crop_pad", 40)))
         _draw_dashed_rect(d, crop_box, color=(0, 170, 75), width=2, dash=8, gap=6)
-        d.rectangle([x0 - 1, y0 - 1, x1 + 1, y1 + 1], outline=(255, 255, 255), width=5)
-        d.rectangle([x0, y0, x1, y1], outline=(255, 36, 36), width=3)
+        if b.get("poly") and len(b["poly"]) >= 3:
+            pts = [(int(round(p[0])), int(round(p[1]))) for p in b["poly"]]
+            d.polygon(pts, outline=(255, 36, 36), width=3)
+        else:
+            d.rectangle([x0 - 1, y0 - 1, x1 + 1, y1 + 1], outline=(255, 255, 255), width=5)
+            d.rectangle([x0, y0, x1, y1], outline=(255, 36, 36), width=3)
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         _draw_galgame_marker(d, cx, cy, label=f"{b['id']}", color=(255, 36, 36), r=10, font=f_id)
         _text_halo(d, (x0 + 2, max(2, y0 - 18)), f"({x0},{y0})", fill=(210, 20, 20), font=f_pt, radius=1)
         _text_halo(d, (max(2, x1 - 76), min(img_h - 18, y1 + 2)), f"({x1},{y1})", fill=(210, 20, 20), font=f_pt, radius=1)
+
+    # Highlight any overlapping red boxes in bright magenta warning hatch!
+    for ov in _find_box_overlaps(active):
+        ix0, iy0, ix1, iy1 = ov["inter"]
+        d.rectangle([ix0, iy0, ix1, iy1], outline=(220, 0, 220), width=4)
+        for s in range(ix0, ix1 + (iy1 - iy0), 12):
+            d.line([(max(ix0, s - (iy1 - iy0)), min(iy1, iy0 + (s - ix0))), (min(ix1, s), max(iy0, iy0 + (s - ix1)))], fill=(235, 0, 235), width=2)
+        _text_halo(d, (ix0 + 2, max(2, iy0 + 2)), f"OVERLAP {ov['a']}&{ov['b']}", fill=(200, 0, 200), font=f_pt, radius=2)
 
     major = 100 if max(img_w, img_h) <= 1600 else 200
     full_ruled, _, _ = _add_pixel_rulers(full, 0, 0, 1.0, major_step=major, minor_step=major // 2, draw_grid=False)
@@ -666,10 +748,12 @@ def cmd_mark(args) -> dict:
 
     only_ids = set(x.strip() for x in args.ids.split(",") if x.strip()) if args.ids else None
     full_path, sheet_path = render_confirm_images(orig, boxes, work_dir, only_ids=only_ids)
+    overlaps = _find_box_overlaps(boxes)
 
     return {
         "ok": True,
         "count": len(boxes),
+        "overlaps": overlaps,
         "confirm_full": full_path,
         "confirm_sheet": sheet_path,
         "boxes_json": _boxes_path(work_dir),
@@ -726,31 +810,12 @@ def _stitch_all(orig: Image.Image, boxes: List[dict], work_dir: str, out_path: s
         if ed_pil.size != (cw, ch):
             ed_pil = ed_pil.resize((cw, ch), Image.LANCZOS)
         ed_arr = np.asarray(ed_pil, dtype=np.float32)
-
-        # Automatic border-ring color & pure-white matching: eliminates subtle +-3 tint
-        # shifts on flat hair/bg and faint 251-vs-255 rectangles on pure-white manga paper.
-        orig_patch = canvas[cy0:cy1, cx0:cx1]
-        bx0, by0, bx1, by1 = [int(v) for v in b["box"]]
-        mp = int(b.get("mask_pad", 8))
-        lx0, ly0 = max(0, bx0 - cx0 - mp), max(0, by0 - cy0 - mp)
-        lx1, ly1 = min(cw, bx1 - cx0 + mp), min(ch, by1 - cy0 + mp)
-        ring = np.ones((ch, cw), dtype=bool)
-        ring[ly0:ly1, lx0:lx1] = False
-        if int(ring.sum()) >= 64:
-            orig_med = np.median(orig_patch[ring], axis=0)
-            edit_med = np.median(ed_arr[ring], axis=0)
-            dc = np.clip(orig_med - edit_med, -12.0, 12.0)
-            ed_arr = np.clip(ed_arr + dc[None, None, :], 0.0, 255.0)
-            if float(orig_med.min()) >= 252.0:
-                near_white = (ed_arr[:, :, 0] >= 244.0) & (ed_arr[:, :, 1] >= 244.0) & (ed_arr[:, :, 2] >= 244.0)
-                ed_arr[near_white] = 255.0
-
-        alpha = _make_box_mask(
-            cw, ch, crop_box, b["box"], img_w, img_h,
-            mask_pad=mp,
+        _color_match_and_blend(
+            canvas, ed_arr, crop_box, b["box"], img_w, img_h,
+            mask_pad=int(b.get("mask_pad", 8)),
             feather=int(b.get("feather", 8)),
+            poly=b.get("poly"),
         )
-        canvas[cy0:cy1, cx0:cx1] = orig_patch * (1.0 - alpha) + ed_arr * alpha
 
     out_img = Image.fromarray(np.clip(np.round(canvas), 0, 255).astype(np.uint8), mode="RGB")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -922,6 +987,202 @@ def cmd_stitch(args) -> dict:
     return {"ok": True, "output": out_path, "qa_sheet": qa_path}
 
 
+def _get_current_output_path(work_dir: str, sess: dict, override: Optional[str] = None) -> str:
+    if override:
+        return os.path.abspath(override)
+    p = sess.get("output_path")
+    if p and os.path.isfile(p):
+        return p
+    return os.path.join(work_dir, "04_output.png")
+
+
+def _push_history(work_dir: str, cur_path: str) -> Optional[str]:
+    if not os.path.isfile(cur_path):
+        return None
+    hist_dir = os.path.join(work_dir, "history")
+    os.makedirs(hist_dir, exist_ok=True)
+    idx = 1
+    while os.path.isfile(os.path.join(hist_dir, f"v{idx:02d}.png")):
+        idx += 1
+    snap = os.path.join(hist_dir, f"v{idx:02d}.png")
+    Image.open(cur_path).save(snap)
+    return snap
+
+
+def cmd_inspect_out(args) -> dict:
+    """Split current finished output into 4 overlapping high-res quadrants with pixel rulers.
+
+    Lets a nearsighted VLM audit EVERY corner of the actual stitched page at crisp resolution
+    (catches cross-box cuts, stray kana, seam artifacts, and font breaks that isolated box QA misses).
+    """
+    work_dir = os.path.abspath(args.work)
+    sess = _load_json(_session_path(work_dir))
+    cur_path = _get_current_output_path(work_dir, sess, args.image)
+    if not os.path.isfile(cur_path):
+        raise FileNotFoundError(f"Output image not found: {cur_path}")
+    img = Image.open(cur_path).convert("RGB")
+    w, h = img.size
+
+    ov = int(min(w, h) * 0.06)
+    mx, my = w // 2, h // 2
+    quads = [
+        ("q1_TL", (0, 0, min(w, mx + ov), min(h, my + ov))),
+        ("q2_TR", (max(0, mx - ov), 0, w, min(h, my + ov))),
+        ("q3_BL", (0, max(0, my - ov), min(w, mx + ov), h)),
+        ("q4_BR", (max(0, mx - ov), max(0, my - ov), w, h)),
+    ]
+    audit_dir = os.path.join(work_dir, "audit")
+    os.makedirs(audit_dir, exist_ok=True)
+
+    out_paths = {}
+    step = 100 if max(w, h) <= 1800 else 200
+    for name, (x0, y0, x1, y1) in quads:
+        sub = img.crop((x0, y0, x1, y1))
+        ruled, _, _ = _add_pixel_rulers(sub, x0, y0, 1.0, major_step=step, minor_step=step // 2, draw_grid=False)
+        qp = os.path.join(audit_dir, f"{name}.png")
+        ruled.save(qp)
+        out_paths[name] = {"path": qp, "box": [x0, y0, x1, y1]}
+
+    return {
+        "ok": True,
+        "inspected": cur_path,
+        "image_size": [w, h],
+        "quadrants": out_paths,
+        "hint": "逐张检查 q1_TL..q4_BR，列出任何错字/切边/残余假名/字体断层，并用 `box_edit patch` 在当前成品上直接局部精修！",
+    }
+
+
+def cmd_patch(args) -> dict:
+    """Gemini-App / Nano-Banana style iterative local edit ON TOP OF current `04_output.png`.
+
+    Crops from the current finished canvas (preserving all previously accepted translations!),
+    runs Qwen-Image-2.1-Turbo 8-step to fix a specific defect, snapshots history for rollback,
+    blends seamlessly back onto `04_output.png`, and saves a zoomed [BEFORE | AFTER] diff image.
+    """
+    from .pipeline import QwenImage21Pipeline, resolve_default_paths
+
+    work_dir = os.path.abspath(args.work)
+    sess = _load_json(_session_path(work_dir))
+    cur_path = _get_current_output_path(work_dir, sess, args.target)
+    if not os.path.isfile(cur_path):
+        raise FileNotFoundError(f"Current output image not found: {cur_path}")
+
+    cur_img = Image.open(cur_path).convert("RGB")
+    img_w, img_h = cur_img.size
+
+    x0, y0, x1, y1 = [int(round(float(v))) for v in args.box.split(",")]
+    x0, x1 = max(0, min(x0, x1)), min(img_w, max(x0, x1))
+    y0, y1 = max(0, min(y0, y1)), min(img_h, max(y0, y1))
+    text_box = [x0, y0, x1, y1]
+    crop_box = _compute_crop_box(text_box, img_w, img_h, int(args.crop_pad))
+    cx0, cy0, cx1, cy1 = crop_box
+    cw, ch = cx1 - cx0, cy1 - cy0
+
+    snap_path = _push_history(work_dir, cur_path)
+    crop_pil = cur_img.crop(crop_box)
+
+    max_res = min(int(args.tile_res), 512)
+    diag = math.sqrt(cw * ch)
+    res = int(round(min(max(diag * 1.35, 384), max_res) / 32.0)) * 32
+    res = max(384, min(max_res, res))
+
+    use_turbo = not args.base
+    dit_p, llm_p, mmp_p, vae_p = resolve_default_paths(args.models_dir, turbo=use_turbo)
+    pipe = QwenImage21Pipeline(
+        dit_p, llm_p, mmp_p, vae_p,
+        f32acc=True, fa_f16acc=not args.fa_f32acc, keep_te_loaded=False,
+    )
+    n_steps = 8 if pipe.is_turbo else 25
+    t0 = time.perf_counter()
+    ed_pil, tinfo = pipe.generate(
+        prompt=args.prompt,
+        images=[crop_pil],
+        resolution=res,
+        steps=n_steps,
+        cfg=1.0,
+        seed=int(args.seed),
+        cache_mode="none" if pipe.is_turbo else "fbcache",
+    )
+    dt = time.perf_counter() - t0
+    del pipe
+    gc.collect()
+
+    if ed_pil.size != (cw, ch):
+        ed_pil = ed_pil.resize((cw, ch), Image.LANCZOS)
+    ed_arr = np.asarray(ed_pil.convert("RGB"), dtype=np.float32)
+
+    canvas = np.asarray(cur_img, dtype=np.float32).copy()
+    _color_match_and_blend(
+        canvas, ed_arr, crop_box, text_box, img_w, img_h,
+        mask_pad=int(args.mask_pad), feather=int(args.feather),
+    )
+    out_path = os.path.abspath(args.out) if args.out else cur_path
+    new_img = Image.fromarray(np.clip(np.round(canvas), 0, 255).astype(np.uint8), mode="RGB")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    new_img.save(out_path)
+
+    # Save zoomed [BEFORE | AFTER] patch comparison image
+    patch_dir = os.path.join(work_dir, "patches")
+    os.makedirs(patch_dir, exist_ok=True)
+    pidx = 1
+    while os.path.isfile(os.path.join(patch_dir, f"patch_{pidx:02d}_cmp.png")):
+        pidx += 1
+    vx0, vy0 = max(0, cx0 - 16), max(0, cy0 - 16)
+    vx1, vy1 = min(img_w, cx1 + 16), min(img_h, cy1 + 16)
+    vw, vh = vx1 - vx0, vy1 - vy0
+    sc = min(2.2, max(1.0, 380.0 / max(vw, vh, 1)))
+    sw, sh = int(round(vw * sc)), int(round(vh * sc))
+    b_im = cur_img.crop((vx0, vy0, vx1, vy1)).resize((sw, sh), Image.LANCZOS)
+    a_im = new_img.crop((vx0, vy0, vx1, vy1)).resize((sw, sh), Image.LANCZOS)
+    cmp_im = Image.new("RGB", (sw * 2 + 8, sh + 34), (255, 255, 255))
+    cd = ImageDraw.Draw(cmp_im)
+    cd.rectangle([0, 0, cmp_im.width, 34], fill=(32, 46, 68))
+    cd.text((8, 8), f"PATCH #{pidx:02d} box={text_box} seed={args.seed} ({dt:.1f}s) | LEFT=BEFORE  RIGHT=AFTER", fill=(255, 230, 120), font=_load_font(13, bold=True))
+    cmp_im.paste(b_im, (0, 34))
+    cmp_im.paste(a_im, (sw + 8, 34))
+    cd.line([(sw + 4, 34), (sw + 4, cmp_im.height)], fill=(255, 70, 70), width=2)
+    cmp_path = os.path.join(patch_dir, f"patch_{pidx:02d}_cmp.png")
+    cmp_im.save(cmp_path)
+
+    sess["output_path"] = out_path
+    sess.setdefault("patches", []).append({
+        "idx": pidx,
+        "box": text_box,
+        "crop_box": list(crop_box),
+        "seed": int(args.seed),
+        "prompt": args.prompt,
+        "gen_s": round(dt, 2),
+        "backup": snap_path,
+        "cmp": cmp_path,
+    })
+    _save_json(_session_path(work_dir), sess)
+
+    return {
+        "ok": True,
+        "patch_idx": pidx,
+        "output": out_path,
+        "backup": snap_path,
+        "patch_cmp": cmp_path,
+        "gen_s": round(dt, 2),
+        "sample_s": round(tinfo.get("dit_sample_s", 0.0), 2),
+    }
+
+
+def cmd_rollback(args) -> dict:
+    """Restore the most recent history snapshot into current output."""
+    work_dir = os.path.abspath(args.work)
+    sess = _load_json(_session_path(work_dir))
+    cur_path = _get_current_output_path(work_dir, sess, args.target)
+    hist_dir = os.path.join(work_dir, "history")
+    snaps = sorted(f for f in os.listdir(hist_dir) if f.endswith(".png")) if os.path.isdir(hist_dir) else []
+    if not snaps:
+        raise FileNotFoundError("No history snapshots available to rollback.")
+    snap = os.path.join(hist_dir, snaps[-1])
+    Image.open(snap).save(cur_path)
+    os.remove(snap)
+    return {"ok": True, "restored_from": snaps[-1], "output": cur_path}
+
+
 def cmd_zoom(args) -> dict:
     """Quick 2-3x magnified crop with original-pixel rulers for reading tiny/blurry text."""
     work_dir = os.path.abspath(args.work)
@@ -981,6 +1242,29 @@ def main(argv=None):
     p_zm.add_argument("--scale", type=float, default=0.0, help="Zoom factor (0 = auto up to 3x)")
     p_zm.add_argument("--out", default=None, help="Optional output PNG path")
 
+    p_io = sub.add_parser("inspect-out", help="Split current output into 4 overlapping high-res quadrants with pixel rulers")
+    p_io.add_argument("--work", required=True, help="Session working directory")
+    p_io.add_argument("--image", default=None, help="Optional explicit output image path to audit")
+
+    p_pa = sub.add_parser("patch", help="Iterative local Turbo edit ON TOP OF current output (Gemini-App / Nano-Banana loop)")
+    p_pa.add_argument("--work", required=True, help="Session working directory")
+    p_pa.add_argument("--box", required=True, help="Target defect box 'x0,y0,x1,y1' in original image pixels")
+    p_pa.add_argument("--prompt", required=True, help="Focused Chinese edit prompt describing the exact local fix")
+    p_pa.add_argument("--target", default=None, help="Current canvas image to patch (default: session output)")
+    p_pa.add_argument("--out", default=None, help="Output path (default: overwrite target after saving history backup)")
+    p_pa.add_argument("--seed", type=int, default=42, help="Random seed")
+    p_pa.add_argument("--tile-res", type=int, default=512, help="Max tile resolution (default 512)")
+    p_pa.add_argument("--crop-pad", type=int, default=48, help="Context padding around box (default 48)")
+    p_pa.add_argument("--mask-pad", type=int, default=2, help="Mask padding around box (default 2)")
+    p_pa.add_argument("--feather", type=int, default=8, help="Feather radius (default 8)")
+    p_pa.add_argument("--base", action="store_true", help="Use Base 25-step model instead of default Turbo 8-step")
+    p_pa.add_argument("--fa-f32acc", action="store_true", help="Use F32 accumulation in FlashAttention")
+    p_pa.add_argument("--models-dir", default=r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models")
+
+    p_rb = sub.add_parser("rollback", help="Undo the most recent `patch` from history snapshot")
+    p_rb.add_argument("--work", required=True, help="Session working directory")
+    p_rb.add_argument("--target", default=None, help="Target output path to restore")
+
     args = ap.parse_args(argv)
     if args.cmd == "init":
         res = cmd_init(args)
@@ -992,6 +1276,12 @@ def main(argv=None):
         res = cmd_stitch(args)
     elif args.cmd == "zoom":
         res = cmd_zoom(args)
+    elif args.cmd == "inspect-out":
+        res = cmd_inspect_out(args)
+    elif args.cmd == "patch":
+        res = cmd_patch(args)
+    elif args.cmd == "rollback":
+        res = cmd_rollback(args)
     else:
         ap.error(f"Unknown command {args.cmd}")
         return
