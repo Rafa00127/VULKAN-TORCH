@@ -20,13 +20,13 @@ import os
 import sys
 from PIL import Image
 
-from .pipeline import QwenImage21Pipeline, resolve_default_paths
+from .pipeline import QwenImage21Pipeline, default_models_dir, resolve_default_paths
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Qwen-Image 2.1 (T2I & Image Edit) on VulkanTorch")
-    p.add_argument("--models-dir", default=r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models",
-                   help="Root models dir containing diffusion_models/, text_encoders/, vae/")
+    p.add_argument("--models-dir", default=default_models_dir(),
+                   help="Root models dir containing diffusion_models/, text_encoders/, vae/ (or set QWEN_IMAGE21_MODELS_DIR)")
     p.add_argument("--dit", default=None, help="Override path to qwen_image_2.1 DiT (.safetensors or .gguf)")
     p.add_argument("--turbo", action="store_true", help="Use Qwen-Image-2.1-Turbo 8-step model (default when present)")
     p.add_argument("--base", action="store_true", help="Force Qwen-Image-2.1 Base 25-step model instead of Turbo")

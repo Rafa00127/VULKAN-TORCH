@@ -76,8 +76,36 @@ def resize_ref_image(pil_img: Image.Image, resolution: int = 1024) -> Tuple[np.n
     return img_vae, img_vl, width, height
 
 
+def default_models_dir() -> str:
+    """Resolve default Qwen-Image 2.1 models root directory.
+
+    Order:
+      1. Environment variable `QWEN_IMAGE21_MODELS_DIR`
+      2. Optional sibling file `models_dir.txt` inside the `qwen_image21_vt` package
+      3. Local `models/` directory next to the package root (portable share bundle)
+      4. Legacy default `D:\\ProgrammingStuff\\ImageGenerate\\sd.cpp-webui-master\\models`
+    """
+    env_dir = os.environ.get("QWEN_IMAGE21_MODELS_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    cfg_txt = os.path.join(pkg_dir, "models_dir.txt")
+    if os.path.isfile(cfg_txt):
+        try:
+            with open(cfg_txt, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+            if val:
+                return val
+        except Exception:
+            pass
+    local_models = os.path.abspath(os.path.join(pkg_dir, "..", "..", "models"))
+    if os.path.isdir(os.path.join(local_models, "diffusion_models")):
+        return local_models
+    return r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models"
+
+
 def resolve_default_paths(
-    models_dir: str, prefer_int8: bool = True, turbo: bool = True
+    models_dir: Optional[str] = None, prefer_int8: bool = True, turbo: bool = True
 ) -> Tuple[str, str, str, str]:
     """Locate default Qwen-Image 2.1 model files inside a models directory.
 
@@ -85,6 +113,8 @@ def resolve_default_paths(
     native SINT8 CoopMat1) when present and `turbo=True`, falling back to Base
     `qwen_image_2.1_int8_convrot.safetensors` or `qwen_image_2.1-Q8_0.gguf`.
     """
+    if not models_dir:
+        models_dir = default_models_dir()
     dm_dir = os.path.join(models_dir, "diffusion_models")
     dit_i8 = os.path.join(dm_dir, "qwen_image_2.1_int8_convrot.safetensors")
     dit_q8 = os.path.join(dm_dir, "qwen_image_2.1-Q8_0.gguf")

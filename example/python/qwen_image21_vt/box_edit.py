@@ -674,31 +674,36 @@ def cmd_init(args) -> dict:
 
     boxes: List[dict] = []
     t_ocr = 0.0
+    ocr_note = ""
     if not args.no_ocr:
-        t0 = time.perf_counter()
-        from .tiled_edit import detect_blocks_spotting, load_paddleocr_vl
-        vl = load_paddleocr_vl()
-        blocks = detect_blocks_spotting(orig, vl=vl)
-        del vl
-        gc.collect()
-        t_ocr = time.perf_counter() - t0
-        for idx, blk in enumerate(blocks):
-            src_txt = "".join(blk.lines_src) if blk.vertical else " ".join(blk.lines_src)
-            boxes.append(_normalize_box_entry({
-                "id": f"B{idx + 1:02d}",
-                "box": list(blk.box),
-                "src": src_txt,
-                "dst": "",
-                "vertical": bool(blk.vertical),
-                "plain": bool(blk.is_plain_printed),
-                "mode": "turbo",
-                "crop_pad": 40,
-                "mask_pad": 8,
-                "feather": 8,
-                "style_hint": "",
-                "prompt": "",
-                "enabled": True,
-            }, idx, img_w, img_h))
+        try:
+            t0 = time.perf_counter()
+            from .tiled_edit import detect_blocks_spotting, load_paddleocr_vl
+            vl = load_paddleocr_vl()
+            blocks = detect_blocks_spotting(orig, vl=vl)
+            del vl
+            gc.collect()
+            t_ocr = time.perf_counter() - t0
+            for idx, blk in enumerate(blocks):
+                src_txt = "".join(blk.lines_src) if blk.vertical else " ".join(blk.lines_src)
+                boxes.append(_normalize_box_entry({
+                    "id": f"B{idx + 1:02d}",
+                    "box": list(blk.box),
+                    "src": src_txt,
+                    "dst": "",
+                    "vertical": bool(blk.vertical),
+                    "plain": bool(blk.is_plain_printed),
+                    "mode": "turbo",
+                    "crop_pad": 40,
+                    "mask_pad": 8,
+                    "feather": 8,
+                    "style_hint": "",
+                    "prompt": "",
+                    "enabled": True,
+                }, idx, img_w, img_h))
+        except Exception as exc:
+            ocr_note = f"PaddleOCR-VL unavailable ({exc}); continuing with pure visual coordinate grid."
+            print(f"[box_edit] {ocr_note}", file=sys.stderr, flush=True)
 
     # Render 01_grid_overview.png with pixel rulers, grid, and auto-detected boxes
     ov = orig.copy()
@@ -730,7 +735,7 @@ def cmd_init(args) -> dict:
     _save_json(_session_path(work_dir), sess)
     _save_json(_boxes_path(work_dir), boxes)
 
-    return {
+    res = {
         "ok": True,
         "work_dir": work_dir,
         "image_path": img_path,
@@ -740,6 +745,9 @@ def cmd_init(args) -> dict:
         "boxes_json": _boxes_path(work_dir),
         "boxes": [{"id": b["id"], "box": b["box"], "src": b["src"], "vertical": b["vertical"], "plain": b.get("plain", False)} for b in boxes],
     }
+    if ocr_note:
+        res["ocr_note"] = ocr_note
+    return res
 
 
 def cmd_mark(args) -> dict:
@@ -944,22 +952,25 @@ def cmd_render(args) -> dict:
 
     # Optional PaddleOCR-VL readback check (runs AFTER DiT is unloaded so VRAM stays super safe!)
     if args.verify:
-        from .tiled_edit import load_paddleocr_vl, verify_blocks_acc
-        vl = load_paddleocr_vl()
-        for b in boxes:
-            bid = b["id"]
-            if not b.get("enabled", True) or not (b.get("dst") or "").strip():
-                continue
-            if only_ids is not None and bid not in only_ids:
-                continue
-            x0, y0, x1, y1 = b["box"]
-            crop_chk = stitched.crop((max(0, x0 - 16), max(0, y0 - 16), min(img_w, x1 + 16), min(img_h, y1 + 16)))
-            ocr_txt, _, _ = vl.read(crop_chk, prompt="OCR:", max_new_tokens=96)
-            acc = verify_blocks_acc(ocr_txt, [b["dst"]])
-            render_stats.setdefault(bid, {})["ocr_txt"] = ocr_txt
-            render_stats[bid]["ocr_acc"] = round(acc, 3)
-        del vl
-        gc.collect()
+        try:
+            from .tiled_edit import load_paddleocr_vl, verify_blocks_acc
+            vl = load_paddleocr_vl()
+            for b in boxes:
+                bid = b["id"]
+                if not b.get("enabled", True) or not (b.get("dst") or "").strip():
+                    continue
+                if only_ids is not None and bid not in only_ids:
+                    continue
+                x0, y0, x1, y1 = b["box"]
+                crop_chk = stitched.crop((max(0, x0 - 16), max(0, y0 - 16), min(img_w, x1 + 16), min(img_h, y1 + 16)))
+                ocr_txt, _, _ = vl.read(crop_chk, prompt="OCR:", max_new_tokens=96)
+                acc = verify_blocks_acc(ocr_txt, [b["dst"]])
+                render_stats.setdefault(bid, {})["ocr_txt"] = ocr_txt
+                render_stats[bid]["ocr_acc"] = round(acc, 3)
+            del vl
+            gc.collect()
+        except Exception as exc:
+            print(f"[box_edit] --verify skipped (PaddleOCR-VL unavailable: {exc})", file=sys.stderr, flush=True)
 
     qa_path = render_qa_sheet(orig, stitched, boxes, render_stats, work_dir)
     sess["render_stats"] = render_stats
@@ -1227,6 +1238,9 @@ def main(argv=None):
     p_mark.add_argument("--boxes", default=None, help="Optional path to boxes JSON (synced into work/boxes.json)")
     p_mark.add_argument("--ids", default=None, help="Optional comma-separated box IDs to include in confirm view")
 
+    from .pipeline import default_models_dir
+    def_models = default_models_dir()
+
     p_ren = sub.add_parser("render", help="Per-box Turbo 8-step local redraw + tight stitch + zoomed QA sheet")
     p_ren.add_argument("--work", required=True, help="Session working directory")
     p_ren.add_argument("--ids", default=None, help="Comma-separated box IDs to render/retry (default: all unrendered)")
@@ -1236,7 +1250,7 @@ def main(argv=None):
     p_ren.add_argument("--base", action="store_true", help="Use Base 25-step model instead of default Turbo 8-step")
     p_ren.add_argument("--fa-f32acc", action="store_true", help="Use F32 accumulation in FlashAttention")
     p_ren.add_argument("--verify", action="store_true", help="Run PaddleOCR-VL OCR verification after render")
-    p_ren.add_argument("--models-dir", default=r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models")
+    p_ren.add_argument("--models-dir", default=def_models)
     p_ren.add_argument("--out", default=None, help="Override output PNG path (default: <work>/04_output.png)")
 
     p_st = sub.add_parser("stitch", help="Re-composite 04_output.png from saved per-box edits (0 GPU)")
@@ -1266,7 +1280,7 @@ def main(argv=None):
     p_pa.add_argument("--feather", type=int, default=8, help="Feather radius (default 8)")
     p_pa.add_argument("--base", action="store_true", help="Use Base 25-step model instead of default Turbo 8-step")
     p_pa.add_argument("--fa-f32acc", action="store_true", help="Use F32 accumulation in FlashAttention")
-    p_pa.add_argument("--models-dir", default=r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models")
+    p_pa.add_argument("--models-dir", default=def_models)
 
     p_rb = sub.add_parser("rollback", help="Undo the most recent `patch` from history snapshot")
     p_rb.add_argument("--work", required=True, help="Session working directory")
