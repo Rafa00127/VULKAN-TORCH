@@ -259,25 +259,33 @@ class QwenImage21DiT:
                     raw = f.read(hi - lo)
                     if dt == "I8":
                         t = mem.tensor(dst_shape, vt.I8, raw)
-                        self.w[k] = t
-                        prefix = k[:-len(".weight")] if k.endswith(".weight") else k
-                        qm = quant_meta.get(prefix, {})
-                        self.w_rot[k] = int(qm.get("convrot_groupsize", 256)) if qm.get("convrot", False) else 0
+                        k_clean = k[len("model.diffusion_model."):] if k.startswith("model.diffusion_model.") else k
+                        self.w[k_clean] = t
+                        prefix = k_clean[:-len(".weight")] if k_clean.endswith(".weight") else k_clean
+                        qm = quant_meta.get(prefix, quant_meta.get("model.diffusion_model." + prefix, {}))
+                        self.w_rot[k_clean] = int(qm.get("convrot_groupsize", 256)) if qm.get("convrot", False) else 0
                     elif dt == "F32":
                         t = mem.tensor(dst_shape, vt.F32, raw)
-                        if k.endswith(".weight_scale"):
-                            w_key = k[:-len(".weight_scale")] + ".weight"
+                        k_clean = k[len("model.diffusion_model."):] if k.startswith("model.diffusion_model.") else k
+                        if k_clean.endswith(".weight_scale"):
+                            w_key = k_clean[:-len(".weight_scale")] + ".weight"
                             self.w_scales[w_key] = t
                         else:
-                            self.w[k] = t
+                            if k_clean == "txt_in.text_norm.weight":
+                                arr = np.frombuffer(raw, dtype=np.float32).copy()
+                                if float(np.mean(arr)) < 0.5:
+                                    arr = arr + 1.0
+                                t = mem.tensor(dst_shape, vt.F32, arr.tobytes())
+                            self.w[k_clean] = t
                     elif dt == "BF16":
+                        k_clean = k[len("model.diffusion_model."):] if k.startswith("model.diffusion_model.") else k
                         arr = _bf16_bytes_to_f32(raw, shape)
                         if len(shape) == 1:
-                            if k == "txt_in.text_norm.weight":
+                            if k_clean == "txt_in.text_norm.weight" and float(np.mean(arr)) < 0.5:
                                 arr = arr + 1.0
-                            self.w[k] = mem.tensor(dst_shape, vt.F32, np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+                            self.w[k_clean] = mem.tensor(dst_shape, vt.F32, np.ascontiguousarray(arr, dtype=np.float32).tobytes())
                         else:
-                            self.w[k] = mem.tensor(dst_shape, vt.F16, np.ascontiguousarray(arr, dtype=np.float16).tobytes())
+                            self.w[k_clean] = mem.tensor(dst_shape, vt.F16, np.ascontiguousarray(arr, dtype=np.float16).tobytes())
 
     def _linear(self, x: vt.Tensor, weight_key: str) -> vt.Tensor:
         if weight_key in self.w_scales:
@@ -285,26 +293,28 @@ class QwenImage21DiT:
         return vt.linear(x, self.w[weight_key])
 
     def _load_weights(self):
-        for name in self.gf.names():
-            tname = self.gf.type_name(name)
-            if tname == "bf16":
-                shape = self.gf.shape(name)
-                if len(shape) == 1:
-                    # 1D norm weight -> F32 (Vulkan MUL does not support BF16)
-                    if name == "txt_in.text_norm.weight":
-                        # ZeroCenteredRMSNorm: stored weight is (scale - 1.0), add 1.0 once!
-                        arr = self.gf.tensor(name, dtype=vt.F32).numpy() + 1.0
-                        mem = vt.Memory(self.dev, arr.nbytes)
-                        self._extra_mems.append(mem)
-                        self.w[name] = mem.tensor(list(arr.shape), vt.F32, arr.tobytes())
-                    else:
-                        self.w[name] = self.gf.tensor(name, dtype=vt.F32)
-                else:
-                    # 2D linear weight -> F16 (4.3x faster coopmat1 GEMM vs scalar BF16!)
-                    self.w[name] = self.gf.tensor(name, dtype=vt.F16)
+        for raw_name in self.gf.names():
+            name = raw_name[len("model.diffusion_model."):] if raw_name.startswith("model.diffusion_model.") else raw_name
+            tname = self.gf.type_name(raw_name)
+            shape = self.gf.shape(raw_name)
+            if name == "txt_in.text_norm.weight":
+                # ZeroCenteredRMSNorm: official/ComfyUI weights store (scale - 1.0) with mean ~ 0;
+                # add 1.0 safely regardless of whether the GGUF stores it as bf16, f16, or f32.
+                arr = self.gf.tensor(raw_name, dtype=vt.F32).numpy()
+                if float(np.mean(arr)) < 0.5:
+                    arr = arr + 1.0
+                mem = vt.Memory(self.dev, arr.nbytes)
+                self._extra_mems.append(mem)
+                self.w[name] = mem.tensor(list(arr.shape), vt.F32, np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+            elif len(shape) == 1 and tname in ("bf16", "f16"):
+                # 1D norm/bias weight -> F32 (Vulkan elementwise MUL/ADD expects F32)
+                self.w[name] = self.gf.tensor(raw_name, dtype=vt.F32)
+            elif tname == "bf16":
+                # 2D BF16 linear weight -> F16 (fast CoopMat GEMM vs scalar BF16)
+                self.w[name] = self.gf.tensor(raw_name, dtype=vt.F16)
             else:
-                # Keep native Q8_0 (60+ TFLOPS on RX 7900 XTX with 64x128 2-warp tile)
-                self.w[name] = self.gf.tensor(name)
+                # Keep native quantized tensors (Q4_K_M / Q5_K_M / Q4_0 / Q6_K / Q8_0 / F16 / F32)
+                self.w[name] = self.gf.tensor(raw_name)
 
     def _build_modulation(self, t_emb: vt.Tensor) -> Tuple[vt.Tensor, vt.Tensor, vt.Tensor, vt.Tensor, vt.Tensor]:
         """Compute (temb, scale1, gate1, scale2, gate2) for a single timestep [1, 256]."""

@@ -194,7 +194,14 @@ class Qwen3VLVisionTower:
         for name in self.gf.names():
             if name in ("v.patch_embd.weight", "v.patch_embd.weight.1", "v.patch_embd.bias", "v.position_embd.weight"):
                 continue
-            self.w[name] = self.gf.tensor(name)
+            tname = self.gf.type_name(name)
+            shape = self.gf.shape(name)
+            if len(shape) == 1 and tname in ("bf16", "f16"):
+                self.w[name] = self.gf.tensor(name, dtype=vt.F32)
+            elif tname == "bf16":
+                self.w[name] = self.gf.tensor(name, dtype=vt.F16)
+            else:
+                self.w[name] = self.gf.tensor(name)
 
     def _ln(self, x: vt.Tensor, w: vt.Tensor, b: vt.Tensor) -> vt.Tensor:
         return vt.add(vt.mul(vt.layer_norm(x, 1e-6), w), b)

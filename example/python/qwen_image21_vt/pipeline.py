@@ -104,35 +104,96 @@ def default_models_dir() -> str:
     return r"D:\ProgrammingStuff\ImageGenerate\sd.cpp-webui-master\models"
 
 
+def _pick_first_matching(directory: str, exact_names: Sequence[str], predicate, rank_fn=None) -> Optional[str]:
+    for nm in exact_names:
+        p = os.path.join(directory, nm)
+        if os.path.isfile(p):
+            return p
+    if not os.path.isdir(directory):
+        return None
+    matches = []
+    for fn in os.listdir(directory):
+        full = os.path.join(directory, fn)
+        if os.path.isfile(full) and predicate(fn.lower()):
+            matches.append((rank_fn(fn.lower()) if rank_fn else 0, fn.lower(), full))
+    if not matches:
+        return None
+    matches.sort()
+    return matches[0][2]
+
+
+def _quant_rank(fn_lo: str) -> int:
+    # Prefer INT8 ConvRot > Q8_0 > Q6_K > Q5_K_M > Q5_K_S > Q5_0 > Q4_K_XL > Q4_K_M > Q4_K_S > Q4_0 > Q3_K_M > BF16/F16
+    order = (
+        "int8_convrot", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_0",
+        "q4_k_xl", "q4_k_m", "q4_k_s", "q4_0", "iq4_xs", "q3_k_m", "bf16", "f16",
+    )
+    for idx, tok in enumerate(order):
+        if tok in fn_lo:
+            return idx
+    return len(order)
+
+
 def resolve_default_paths(
     models_dir: Optional[str] = None, prefer_int8: bool = True, turbo: bool = True
 ) -> Tuple[str, str, str, str]:
     """Locate default Qwen-Image 2.1 model files inside a models directory.
 
-    Defaults to `qwen_image_2.1_turbo_int8_convrot.safetensors` (8-step distilled Turbo,
-    native SINT8 CoopMat1) when present and `turbo=True`, falling back to Base
-    `qwen_image_2.1_int8_convrot.safetensors` or `qwen_image_2.1-Q8_0.gguf`.
+    Auto-discovers both INT8 ConvRot safetensors (12-24 GB GPUs) and community 4-bit/5-bit
+    Turbo GGUFs (e.g. `Qwen-Image-2.1-Turbo-Q4_K_M.gguf` / `Q5_K_M.gguf` for 8 GB RTX 4060!),
+    as well as any `Qwen3-VL-8B` / `mmproj` GGUF variants placed under `text_encoders/`.
     """
     if not models_dir:
         models_dir = default_models_dir()
     dm_dir = os.path.join(models_dir, "diffusion_models")
-    dit_i8 = os.path.join(dm_dir, "qwen_image_2.1_int8_convrot.safetensors")
-    dit_q8 = os.path.join(dm_dir, "qwen_image_2.1-Q8_0.gguf")
-    base_dit = dit_i8 if (prefer_int8 and os.path.isfile(dit_i8)) else dit_q8
+    te_dir = os.path.join(models_dir, "text_encoders")
+    vae_dir = os.path.join(models_dir, "vae")
+
+    base_exact = (
+        ["qwen_image_2.1_int8_convrot.safetensors", "qwen_image_2.1-Q8_0.gguf"]
+        if prefer_int8 else ["qwen_image_2.1-Q8_0.gguf", "qwen_image_2.1_int8_convrot.safetensors"]
+    )
+    base_dit = _pick_first_matching(
+        dm_dir,
+        base_exact,
+        lambda fn: ("2.1" in fn or "2_1" in fn) and "turbo" not in fn and fn.endswith((".safetensors", ".gguf")),
+        rank_fn=_quant_rank,
+    ) or os.path.join(dm_dir, base_exact[0])
+
     if turbo:
-        dit_t_i8 = os.path.join(dm_dir, "qwen_image_2.1_turbo_int8_convrot.safetensors")
-        dit_t_bf = os.path.join(dm_dir, "qwen_image_2.1_turbo_bf16.safetensors")
-        if prefer_int8 and os.path.isfile(dit_t_i8):
-            dit = dit_t_i8
-        elif os.path.isfile(dit_t_bf):
-            dit = dit_t_bf
-        else:
-            dit = base_dit
+        turbo_exact = (
+            ["qwen_image_2.1_turbo_int8_convrot.safetensors", "qwen_image_2.1_turbo_bf16.safetensors"]
+            if prefer_int8 else ["qwen_image_2.1_turbo_bf16.safetensors", "qwen_image_2.1_turbo_int8_convrot.safetensors"]
+        )
+        dit = _pick_first_matching(
+            dm_dir,
+            turbo_exact,
+            lambda fn: "turbo" in fn and ("qwen" in fn or "2.1" in fn or "2_1" in fn) and fn.endswith((".safetensors", ".gguf")),
+            rank_fn=_quant_rank,
+        ) or base_dit
     else:
         dit = base_dit
-    llm = os.path.join(models_dir, "text_encoders", "Qwen3VL-8B-Instruct-Q4_K_M.gguf")
-    mmproj = os.path.join(models_dir, "text_encoders", "mmproj-Qwen3VL-8B-Instruct-F16.gguf")
-    vae = os.path.join(models_dir, "vae", "qwen_image_2.1_vae_bf16.safetensors")
+
+    llm = _pick_first_matching(
+        te_dir,
+        ["Qwen3VL-8B-Instruct-Q4_K_M.gguf", "Qwen3-VL-8B-Instruct-Q4_K_M.gguf"],
+        lambda fn: "qwen3" in fn and "mmproj" not in fn and fn.endswith(".gguf"),
+        rank_fn=_quant_rank,
+    ) or os.path.join(te_dir, "Qwen3VL-8B-Instruct-Q4_K_M.gguf")
+
+    mmproj = _pick_first_matching(
+        te_dir,
+        ["mmproj-Qwen3VL-8B-Instruct-F16.gguf", "mmproj-Qwen3-VL-8B-Instruct-F16.gguf", "mmproj-F16.gguf", "mmproj-BF16.gguf", "mmproj-Q8_0.gguf"],
+        lambda fn: "mmproj" in fn and fn.endswith(".gguf"),
+        rank_fn=lambda fn: (0 if "f16" in fn and "bf16" not in fn else 1 if "bf16" in fn else 2 if "q8" in fn else 3),
+    ) or os.path.join(te_dir, "mmproj-Qwen3VL-8B-Instruct-F16.gguf")
+
+    vae = _pick_first_matching(
+        vae_dir,
+        ["qwen_image_2.1_vae_bf16.safetensors"],
+        lambda fn: "vae" in fn and fn.endswith(".safetensors"),
+    ) or os.path.join(vae_dir, "qwen_image_2.1_vae_bf16.safetensors")
+
     return dit, llm, mmproj, vae
 
 
