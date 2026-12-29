@@ -57,6 +57,7 @@ layout(constant_id = 11) const uint PAD_V4     = 1;
 layout(constant_id = 12) const uint DOUBLE_BUF = 0;
 
 #define VEC4_PER_ROW     (BK / 16)
+#define K_STEP_V4        (TK / 16)
 #define SHMEM_STRIDE_V4  (VEC4_PER_ROW + PAD_V4)
 #define BUF_A_SLICE      (BM * SHMEM_STRIDE_V4)
 #define BUF_B_SLICE      (BN * SHMEM_STRIDE_V4)
@@ -175,7 +176,7 @@ void main() {
             const uint a_off = (DOUBLE_BUF != 0u) ? (cur_slot * BUF_A_SLICE) : 0u;
             const uint b_off = (DOUBLE_BUF != 0u) ? (cur_slot * BUF_B_SLICE) : 0u;
 
-            [[unroll]] for (uint k_v4 = 0; k_v4 < VEC4_PER_ROW; k_v4++) {
+            [[unroll]] for (uint k_v4 = 0; k_v4 < VEC4_PER_ROW; k_v4 += K_STEP_V4) {
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
                     coopMatLoad(cache_b[cm_col], buf_b, b_off + (warp_c * WN + cm_col * TN) * SHMEM_STRIDE_V4 + k_v4, SHMEM_STRIDE_V4, gl_CooperativeMatrixLayoutColumnMajor);
                 }
@@ -254,7 +255,7 @@ void main() {
 
         barrier();
 
-        [[unroll]] for (uint k_v4 = 0; k_v4 < VEC4_PER_ROW; k_v4++) {
+        [[unroll]] for (uint k_v4 = 0; k_v4 < VEC4_PER_ROW; k_v4 += K_STEP_V4) {
             [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
                 coopMatLoad(cache_b[cm_col], buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE_V4 + k_v4, SHMEM_STRIDE_V4, gl_CooperativeMatrixLayoutColumnMajor);
             }

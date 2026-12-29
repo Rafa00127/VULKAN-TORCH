@@ -1,0 +1,170 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#ifdef USE_DP4A
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+#ifdef D_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define D_TYPE float16_t
+#else
+#define D_TYPE float
+#endif
+
+// Universal W8A8 INT8 GEMM fallback (DP4A / scalar) for GPUs without
+// VK_KHR_cooperative_matrix SINT8 (e.g. GTX 10/16, AMD RDNA2 RX 6000, Intel iGPU)
+// or when VT_VK_I8_FORCE_DP4A=1 is set.
+// Tile: BM=64, BN=64, BK=32 (8 uint32s), WG = 16x16 = 256 threads, 4x4 micro-tile/thread.
+// Uses only 4.6 KB shared memory and identical bindings/push-constants to mul_mm_i8_cm1.comp.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer A_U32 { uint   data_a_u32[]; };
+layout(binding = 1) readonly  buffer B_U32 { uint   data_b_u32[]; };
+layout(binding = 2) writeonly buffer D     { D_TYPE data_d[];     };
+layout(binding = 3) readonly  buffer WS    { float  data_ws[];    };
+layout(binding = 4) readonly  buffer XS    { float  data_xs[];    };
+layout(binding = 5) readonly  buffer Bias  { float  data_bias[];  };
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;        // bytes per row of A [M, K] (multiple of 4)
+    uint stride_b;        // bytes per row of B [N, K or K+16] (multiple of 4)
+    uint stride_d;        // elements per row of D [N, M]
+    uint batch_stride_a;  // bytes per batch of A
+    uint batch_stride_b;  // bytes per batch of B
+    uint batch_stride_d;  // elements per batch of D
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+    uint flags;           // bit0: has_bias, bit1: packed_x_scale, bit2: ws_per_tensor, bit3: xs_per_tensor
+} p;
+
+#define BM     64u
+#define BN     64u
+#define BK_U32  8u
+
+shared uint sh_a[BM][BK_U32 + 1u];
+shared uint sh_b[BN][BK_U32 + 1u];
+
+int dp4a_s8(uint a, uint b) {
+#ifdef USE_DP4A
+    return dotPacked4x8EXT(int(a), int(b));
+#else
+    int ia = int(a);
+    int ib = int(b);
+    return bitfieldExtract(ia,  0, 8) * bitfieldExtract(ib,  0, 8)
+         + bitfieldExtract(ia,  8, 8) * bitfieldExtract(ib,  8, 8)
+         + bitfieldExtract(ia, 16, 8) * bitfieldExtract(ib, 16, 8)
+         + bitfieldExtract(ia, 24, 8) * bitfieldExtract(ib, 24, 8);
+#endif
+}
+
+void main() {
+    const uint ir = gl_WorkGroupID.x;
+    const uint ic = gl_WorkGroupID.y;
+    const uint m0 = ir * BM;
+    const uint n0 = ic * BN;
+    if (m0 >= p.M || n0 >= p.N) {
+        return;
+    }
+
+    const uint batch_idx = gl_WorkGroupID.z;
+    const uint i13 = batch_idx / p.ne12;
+    const uint i12 = batch_idx % p.ne12;
+    const uint i03 = i13 / p.broadcast3;
+    const uint i02 = i12 / p.broadcast2;
+    const uint batch_idx_a = i03 * p.ne02 + i02;
+
+    const uint a_batch_u32 = (batch_idx_a * p.batch_stride_a) >> 2;
+    const uint b_batch_u32 = (batch_idx   * p.batch_stride_b) >> 2;
+    const uint sa_u32      = p.stride_a >> 2;
+    const uint sb_u32      = p.stride_b >> 2;
+    const uint K_u32       = p.K >> 2;
+
+    const uint tx  = gl_LocalInvocationID.x;  // 0..15 (along M)
+    const uint ty  = gl_LocalInvocationID.y;  // 0..15 (along N)
+    const uint tid = ty * 16u + tx;           // 0..255
+
+    int acc[4][4];
+    [[unroll]] for (uint im = 0u; im < 4u; ++im) {
+        [[unroll]] for (uint in_ = 0u; in_ < 4u; ++in_) {
+            acc[im][in_] = 0;
+        }
+    }
+
+    for (uint kb = 0u; kb < K_u32; kb += BK_U32) {
+        // Cooperatively load 64x8 uint32 tiles of A and B (2 uint32s per thread each)
+        [[unroll]] for (uint li = 0u; li < 2u; ++li) {
+            const uint idx = tid + li * 256u;
+            const uint row = idx >> 3;
+            const uint ku  = idx & 7u;
+            const uint gk  = kb + ku;
+
+            const uint gm = m0 + row;
+            sh_a[row][ku] = (gm < p.M && gk < K_u32) ? data_a_u32[a_batch_u32 + gm * sa_u32 + gk] : 0u;
+
+            const uint gn = n0 + row;
+            sh_b[row][ku] = (gn < p.N && gk < K_u32) ? data_b_u32[b_batch_u32 + gn * sb_u32 + gk] : 0u;
+        }
+        barrier();
+
+        [[unroll]] for (uint ku = 0u; ku < BK_U32; ++ku) {
+            uint av[4];
+            uint bv[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                av[i] = sh_a[tx + i * 16u][ku];
+                bv[i] = sh_b[ty + i * 16u][ku];
+            }
+            [[unroll]] for (uint im = 0u; im < 4u; ++im) {
+                [[unroll]] for (uint in_ = 0u; in_ < 4u; ++in_) {
+                    acc[im][in_] += dp4a_s8(av[im], bv[in_]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint d_batch_off    = batch_idx * p.batch_stride_d;
+    const bool has_bias       = (p.flags & 1u) != 0u;
+    const bool packed_x_scale = (p.flags & 2u) != 0u;
+    const bool ws_per_tensor  = (p.flags & 4u) != 0u;
+    const bool xs_per_tensor  = (p.flags & 8u) != 0u;
+    const uint xs_batch_off   = batch_idx * p.N;
+
+    float ws_v[4];
+    float b_v[4];
+    [[unroll]] for (uint im = 0u; im < 4u; ++im) {
+        const uint m_idx = m0 + tx + im * 16u;
+        if (m_idx < p.M) {
+            ws_v[im] = ws_per_tensor ? data_ws[0] : data_ws[m_idx];
+            b_v[im]  = has_bias ? data_bias[m_idx] : 0.0;
+        } else {
+            ws_v[im] = 0.0;
+            b_v[im]  = 0.0;
+        }
+    }
+
+    [[unroll]] for (uint in_ = 0u; in_ < 4u; ++in_) {
+        const uint n_idx = n0 + ty + in_ * 16u;
+        if (n_idx < p.N) {
+            float xs;
+            if (packed_x_scale) {
+                xs = uintBitsToFloat(data_b_u32[b_batch_u32 + n_idx * sb_u32 + K_u32]);
+            } else {
+                xs = xs_per_tensor ? data_xs[0] : data_xs[xs_batch_off + n_idx];
+            }
+            [[unroll]] for (uint im = 0u; im < 4u; ++im) {
+                const uint m_idx = m0 + tx + im * 16u;
+                if (m_idx < p.M) {
+                    const float v = float(acc[im][in_]) * (ws_v[im] * xs) + b_v[im];
+                    data_d[d_batch_off + n_idx * p.stride_d + m_idx] = D_TYPE(v);
+                }
+            }
+        }
+    }
+}

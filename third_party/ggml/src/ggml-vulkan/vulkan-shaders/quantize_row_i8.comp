@@ -39,7 +39,7 @@ layout(push_constant) uniform parameter {
 
 // Scratch for Stage 3 of H256 when gl_SubgroupSize == 32 (wave32 GPUs)
 shared vec4  h_stage[256];
-shared float red_sh[8];
+shared float red_sh[32];
 
 vec4 hadamard256_vec4(vec4 v, uint tid) {
     // Stage 0: stride 1 (in-register R4)

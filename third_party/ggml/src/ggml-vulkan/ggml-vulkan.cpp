@@ -1019,6 +1019,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_quantize_row_i8_f16;
     // [out_f16][tile_variant]: 0=128x128_k64, 1=64x128_k64, 2=128x64_k128, 3=64x64_k64
     vk_pipeline pipeline_mul_mm_i8_cm1[2][4];
+    // Universal fallback (DP4A when integer_dot_product, else scalar): [out_f16]
+    vk_pipeline pipeline_mul_mm_i8_fallback[2];
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
     vk_pipeline pipeline_rwkv_wkv7_f32;
@@ -5992,11 +5994,14 @@ static void ggml_vk_load_shaders(vk_device& device) {
     if (device->fp16) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_row_i8_f16, "quantize_row_i8_f16", quantize_row_i8_f16_len, quantize_row_i8_f16_data, "main", 4, sizeof(vk_op_quantize_row_i8_push_constants), {1, 1, 1}, {}, 1, true);
     }
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     if (device->coopmat_int_support &&
-        device->coopmat_int_m == 16 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16) {
+        device->coopmat_int_m == 16 && device->coopmat_int_n == 16 &&
+        (device->coopmat_int_k == 16 || device->coopmat_int_k == 32)) {
         const uint32_t warp = device->subgroup_size;
         const bool can_w32  = (warp == 32) || (device->subgroup_size_control && device->subgroup_min_size <= 32);
         const uint32_t wsz  = can_w32 ? 32u : warp;
+        const uint32_t cm_k = device->coopmat_int_k;
         struct i8_tile_cfg { const char * tag; uint32_t warps, bm, bn, bk, wm, wn, gm, pad_v4, db; };
         const i8_tile_cfg cfgs[4] = {
             { "128x128_k64",  4, 128, 128,  64, 64, 64, 1, 1, 0 },
@@ -6007,16 +6012,50 @@ static void ggml_vk_load_shaders(vk_device& device) {
         for (int ti = 0; ti < 4; ++ti) {
             const auto & c = cfgs[ti];
             const uint32_t bs = c.warps * wsz;
-            std::vector<uint32_t> spec = { bs, c.bm, c.bn, c.bk, c.wm, c.wn, 16u, 16u, 16u, wsz, c.gm, c.pad_v4, c.db };
+            std::vector<uint32_t> spec = { bs, c.bm, c.bn, c.bk, c.wm, c.wn, 16u, 16u, cm_k, wsz, c.gm, c.pad_v4, c.db };
             std::string n32 = std::string("mul_mm_i8_f32_cm1_") + c.tag;
             ggml_vk_create_pipeline2(device, device->pipeline_mul_mm_i8_cm1[0][ti], n32,
                                      mul_mm_i8_f32_cm1_len, mul_mm_i8_f32_cm1_data, "main",
-                                     6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, spec, 1, true, true, wsz);
+                                     6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, spec, 1, true,
+                                     device->subgroup_require_full_support, wsz);
             if (device->fp16) {
                 std::string n16 = std::string("mul_mm_i8_f16_cm1_") + c.tag;
                 ggml_vk_create_pipeline2(device, device->pipeline_mul_mm_i8_cm1[1][ti], n16,
                                          mul_mm_i8_f16_cm1_len, mul_mm_i8_f16_cm1_data, "main",
-                                         6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, spec, 1, true, true, wsz);
+                                         6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, spec, 1, true,
+                                         device->subgroup_require_full_support, wsz);
+            }
+        }
+    }
+#endif
+    {
+        // Universal fallback (DP4A on Vulkan 1.2+ GPUs with integer_dot_product, else scalar).
+        // Used automatically on GPUs without SINT8 CoopMat (GTX 10/16, RX 6000, iGPU)
+        // or when VT_VK_I8_FORCE_DP4A=1 is set. Zero runtime overhead when CoopMat1 is active.
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        const bool use_dp4a = device->integer_dot_product;
+#else
+        const bool use_dp4a = false;
+#endif
+        if (use_dp4a) {
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+            ggml_vk_create_pipeline(device, device->pipeline_mul_mm_i8_fallback[0], "mul_mm_i8_dp4a_f32",
+                                    mul_mm_i8_dp4a_f32_len, mul_mm_i8_dp4a_f32_data, "main",
+                                    6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, {}, 1, true);
+            if (device->fp16) {
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mm_i8_fallback[1], "mul_mm_i8_dp4a_f16",
+                                        mul_mm_i8_dp4a_f16_len, mul_mm_i8_dp4a_f16_data, "main",
+                                        6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, {}, 1, true);
+            }
+#endif
+        } else {
+            ggml_vk_create_pipeline(device, device->pipeline_mul_mm_i8_fallback[0], "mul_mm_i8_scalar_f32",
+                                    mul_mm_i8_scalar_f32_len, mul_mm_i8_scalar_f32_data, "main",
+                                    6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, {}, 1, true);
+            if (device->fp16) {
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mm_i8_fallback[1], "mul_mm_i8_scalar_f16",
+                                        mul_mm_i8_scalar_f16_len, mul_mm_i8_scalar_f16_data, "main",
+                                        6, sizeof(vk_op_mul_mat_i8_push_constants), {1, 1, 1}, {}, 1, true);
             }
         }
     }
@@ -6962,12 +7001,26 @@ static vk_device ggml_vk_get_device(size_t idx) {
                            (vk::ComponentTypeKHR)prop.CType      == vk::ComponentTypeKHR::eSint32 &&
                            (vk::ComponentTypeKHR)prop.ResultType == vk::ComponentTypeKHR::eSint32 &&
                            (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup &&
-                           device->coopmat_int_m == 0
+                           !prop.saturatingAccumulation &&
+                           vk12_features.shaderInt8
                 ) {
-                    device->coopmat_int_support = true;
-                    device->coopmat_int_m = prop.MSize;
-                    device->coopmat_int_n = prop.NSize;
-                    device->coopmat_int_k = prop.KSize;
+                    // Prefer 16x16x32 (NVIDIA Tensor Cores) or 16x16x16 (AMD RDNA3 WMMA).
+                    // Never lock onto smaller shapes (e.g. 8x8x32 / 16x8x32) when 16x16x{16,32} exists.
+                    const bool is_16x16_ok  = (prop.MSize == 16 && prop.NSize == 16 &&
+                                               (prop.KSize == 16 || prop.KSize == 32));
+                    const bool cur_16x16_ok = (device->coopmat_int_m == 16 && device->coopmat_int_n == 16 &&
+                                               (device->coopmat_int_k == 16 || device->coopmat_int_k == 32));
+                    if (is_16x16_ok && (!cur_16x16_ok || prop.KSize > device->coopmat_int_k)) {
+                        device->coopmat_int_support = true;
+                        device->coopmat_int_m = prop.MSize;
+                        device->coopmat_int_n = prop.NSize;
+                        device->coopmat_int_k = prop.KSize;
+                    } else if (device->coopmat_int_m == 0) {
+                        device->coopmat_int_support = true;
+                        device->coopmat_int_m = prop.MSize;
+                        device->coopmat_int_n = prop.NSize;
+                        device->coopmat_int_k = prop.KSize;
+                    }
                 }
 #if defined(VK_KHR_shader_bfloat16) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
                 if (prop.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
@@ -14669,24 +14722,37 @@ static void ggml_vk_mul_mat_i8(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t num_batches = ne12 * ne13;
 
     const int out_idx = (dst->type == GGML_TYPE_F16) ? 1 : 0;
-    int ti = 1;
-    if (M < 64 || N < 64) {
-        ti = 3; // 64x64_k64: tiny M or N (e.g. gate logits, small decode batch)
-    } else if (N <= 1024 && M >= 128) {
-        ti = 2; // 128x64_k128: higher WG count along N + half barriers along K
-    } else {
-        ti = 1; // 64x128_k64: best overall RDNA3 wave32 occupancy (15.4KB LDS, 95-102+ TOPS)
-    }
-    if (const char * env_tile = getenv("VT_VK_I8_TILE")) {
-        if (strcmp(env_tile, "128x128") == 0)     ti = 0;
-        else if (strcmp(env_tile, "64x128") == 0) ti = 1;
-        else if (strcmp(env_tile, "128x64") == 0) ti = 2;
-        else if (strcmp(env_tile, "64x64") == 0)  ti = 3;
-    }
+    const bool force_dp4a = (getenv("VT_VK_I8_FORCE_DP4A") != nullptr);
+    const bool use_cm1 = (!force_dp4a && ctx->device->pipeline_mul_mm_i8_cm1[out_idx][0] != nullptr);
 
-    static const uint32_t tile_bm[4] = { 128,  64, 128, 64 };
-    static const uint32_t tile_bn[4] = { 128, 128,  64, 64 };
-    vk_pipeline pipeline = ctx->device->pipeline_mul_mm_i8_cm1[out_idx][ti];
+    vk_pipeline pipeline = nullptr;
+    uint32_t bm = 64;
+    uint32_t bn = 64;
+    if (use_cm1) {
+        int ti = 1;
+        if (M < 64 || N < 64) {
+            ti = 3; // 64x64_k64: tiny M or N (e.g. gate logits, small decode batch)
+        } else if (N <= 1024 && M >= 128) {
+            ti = 2; // 128x64_k128: higher WG count along N + half barriers along K
+        } else {
+            ti = 1; // 64x128_k64: best overall wave32 occupancy (15.4KB LDS)
+        }
+        if (const char * env_tile = getenv("VT_VK_I8_TILE")) {
+            if (strcmp(env_tile, "128x128") == 0)     ti = 0;
+            else if (strcmp(env_tile, "64x128") == 0) ti = 1;
+            else if (strcmp(env_tile, "128x64") == 0) ti = 2;
+            else if (strcmp(env_tile, "64x64") == 0)  ti = 3;
+        }
+        static const uint32_t tile_bm[4] = { 128,  64, 128, 64 };
+        static const uint32_t tile_bn[4] = { 128, 128,  64, 64 };
+        bm = tile_bm[ti];
+        bn = tile_bn[ti];
+        pipeline = ctx->device->pipeline_mul_mm_i8_cm1[out_idx][ti];
+    } else {
+        bm = 64;
+        bn = 64;
+        pipeline = ctx->device->pipeline_mul_mm_i8_fallback[out_idx];
+    }
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -14715,8 +14781,8 @@ static void ggml_vk_mul_mat_i8(ggml_backend_vk_context * ctx, vk_context& subctx
     pc.broadcast3     = ne13 / ne03;
     pc.flags          = flags;
 
-    const uint32_t blocks_m = CEIL_DIV(M, tile_bm[ti]);
-    const uint32_t blocks_n = CEIL_DIV(N, tile_bn[ti]);
+    const uint32_t blocks_m = CEIL_DIV(M, bm);
+    const uint32_t blocks_n = CEIL_DIV(N, bn);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                               { a_buf, b_buf, d_buf, ws_buf, xs_buf, bias_buf },
                               pc, { blocks_m, blocks_n, num_batches });
@@ -19847,13 +19913,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                        ggml_is_contiguous(op);
             }
         case GGML_OP_MUL_MAT_I8:
-            return device->coopmat_int_support &&
-                   device->coopmat_int_m == 16 &&
-                   device->coopmat_int_n == 16 &&
-                   device->coopmat_int_k == 16 &&
-                   op->src[0]->type == GGML_TYPE_I8 &&
+            return op->src[0]->type == GGML_TYPE_I8 &&
                    op->src[1]->type == GGML_TYPE_I8 &&
                    op->src[2]->type == GGML_TYPE_F32 &&
+                   (op->src[0]->ne[0] % 4) == 0 &&
                    (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && device->fp16)) &&
                    ggml_is_contiguous(op->src[0]) &&
                    ggml_is_contiguous(op->src[1]) &&

@@ -1044,6 +1044,12 @@ void process_shaders() {
     string_to_spv("quantize_row_i8_f16", "quantize_row_i8.comp", {{"X_F16", "1"}});
     string_to_spv("mul_mm_i8_f32", "mul_mm_i8_cm1.comp", {}, true, true);
     string_to_spv("mul_mm_i8_f16", "mul_mm_i8_cm1.comp", {{"D_F16", "1"}}, true, true);
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    string_to_spv("mul_mm_i8_dp4a_f32", "mul_mm_i8_dp4a.comp", {{"USE_DP4A", "1"}});
+    string_to_spv("mul_mm_i8_dp4a_f16", "mul_mm_i8_dp4a.comp", {{"USE_DP4A", "1"}, {"D_F16", "1"}});
+#endif
+    string_to_spv("mul_mm_i8_scalar_f32", "mul_mm_i8_dp4a.comp", {});
+    string_to_spv("mul_mm_i8_scalar_f16", "mul_mm_i8_dp4a.comp", {{"D_F16", "1"}});
 
     string_to_spv("pool2d_f32", "pool2d.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
 

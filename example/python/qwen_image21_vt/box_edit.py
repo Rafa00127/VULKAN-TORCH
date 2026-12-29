@@ -5,7 +5,8 @@ on full-page manga or miss colored/handwritten SFX) can achieve 100% pixel-accur
 manga translation & redraw through a closed-loop visual confirmation protocol inspired by
 `galgame-mcp`'s `_draw_marker` + `_mark_crop`:
 
-  1. `init`   : Run optional PaddleOCR-VL auto-seeding + render `01_grid_overview.png`
+  1. `init`   : Run fast Vulkan manga OCR+BubbleSeg auto-seeding (32.8 MB, ~150 ms; optional
+                PaddleOCR-VL fallback or `--ocr none`) + render `01_grid_overview.png`
                 with original-pixel coordinate rulers and auto-detected boxes.
   2. `mark`   : Normalize AI-submitted boxes (supports `[x0,y0,x1,y1]`, center `point+size`,
                 `nudge`, `expand`) and render:
@@ -662,6 +663,478 @@ def render_qa_sheet(
 
 
 # ---------------------------------------------------------------------------
+# Manga OCR + BubbleSeg Backend (32.8 MB, ~150 ms, default) & Fallback Helpers
+# ---------------------------------------------------------------------------
+
+def _resolve_manga_model_dir(explicit_dir: Optional[str] = None, models_dir: Optional[str] = None) -> Optional[str]:
+    """Locate directory containing manga_det.f32.gguf + manga_rec.f32.gguf + ppocrv6_dict.txt."""
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    py_root = os.path.dirname(pkg_dir)
+    candidates: List[str] = []
+    if explicit_dir:
+        candidates.append(explicit_dir)
+    for env_k in ("MANGA_MODEL_DIR", "MANGA_OCR_MODEL_DIR"):
+        v = os.environ.get(env_k, "").strip()
+        if v:
+            candidates.append(v)
+    if models_dir:
+        candidates.append(os.path.join(models_dir, "manga"))
+    try:
+        from .pipeline import default_models_dir
+        candidates.append(os.path.join(default_models_dir(), "manga"))
+    except Exception:
+        pass
+    # Bundled portable runtime layout: runtime/python/qwen_image21_vt -> runtime/models/manga
+    candidates.append(os.path.join(os.path.dirname(py_root), "models", "manga"))
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(py_root)), "models", "manga"))
+    # Dev repo layout: example/python/qwen_image21_vt -> <repo>/model/manga
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(py_root)), "model", "manga"))
+
+    req = ("manga_det.f32.gguf", "manga_rec.f32.gguf", "ppocrv6_dict.txt")
+    seen = set()
+    for d in candidates:
+        if not d:
+            continue
+        ad = os.path.abspath(d)
+        if ad in seen:
+            continue
+        seen.add(ad)
+        if all(os.path.isfile(os.path.join(ad, f)) for f in req):
+            return ad
+    return None
+
+
+def _order_manga_lines(lines: List[dict], vertical: bool) -> List[dict]:
+    """Manga reading order inside one box: vertical right->left top->bottom; horizontal top->bottom left->right."""
+    if len(lines) <= 1:
+        return list(lines)
+    if vertical:
+        ls = sorted(lines, key=lambda l: -l["bbox"][2])
+        cols: List[List[dict]] = []
+        for l in ls:
+            placed = False
+            for col in cols:
+                cb = col[-1]["bbox"]
+                ov = min(cb[2], l["bbox"][2]) - max(cb[0], l["bbox"][0])
+                if ov > 0.4 * min(cb[2] - cb[0], l["bbox"][2] - l["bbox"][0]):
+                    col.append(l)
+                    placed = True
+                    break
+            if not placed:
+                cols.append([l])
+        out: List[dict] = []
+        for col in cols:
+            col.sort(key=lambda l: l["bbox"][1])
+            out.extend(col)
+        return out
+    ls = sorted(lines, key=lambda l: l["bbox"][1])
+    rows: List[List[dict]] = []
+    for l in ls:
+        placed = False
+        for row in rows:
+            rb = row[-1]["bbox"]
+            ov = min(rb[3], l["bbox"][3]) - max(rb[1], l["bbox"][1])
+            if ov > 0.4 * min(rb[3] - rb[1], l["bbox"][3] - l["bbox"][1]):
+                row.append(l)
+                placed = True
+                break
+        if not placed:
+            rows.append([l])
+    out = []
+    for row in rows:
+        row.sort(key=lambda l: l["bbox"][0])
+        out.extend(row)
+    return out
+
+
+def _smart_join_text(parts: Sequence[str]) -> str:
+    out = ""
+    for p in parts:
+        p = (p or "").strip()
+        if not p:
+            continue
+        if out and out[-1].isascii() and out[-1].isalnum() and p[0].isascii() and p[0].isalnum():
+            out += " "
+        out += p
+    return out
+
+
+def _xy_reading_order(boxes: List[Tuple[float, float, float, float]]) -> List[int]:
+    """Recursive XY-cut reading order: top->bottom tiers, then right->left columns."""
+    def order(ids: List[int]) -> List[int]:
+        if len(ids) <= 1:
+            return ids
+        ids_y = sorted(ids, key=lambda i: boxes[i][1])
+        best = None
+        max_y1 = boxes[ids_y[0]][3]
+        for k in range(1, len(ids_y)):
+            gap = boxes[ids_y[k]][1] - max_y1
+            if gap > 0 and (best is None or gap > best[0]):
+                best = (gap, k)
+            max_y1 = max(max_y1, boxes[ids_y[k]][3])
+        if best is not None:
+            k = best[1]
+            return order(ids_y[:k]) + order(ids_y[k:])
+        ids_x = sorted(ids, key=lambda i: boxes[i][0])
+        best = None
+        max_x1 = boxes[ids_x[0]][2]
+        for k in range(1, len(ids_x)):
+            gap = boxes[ids_x[k]][0] - max_x1
+            if gap > 0 and (best is None or gap > best[0]):
+                best = (gap, k)
+            max_x1 = max(max_x1, boxes[ids_x[k]][2])
+        if best is not None:
+            k = best[1]
+            return order(ids_x[k:]) + order(ids_x[:k])
+        return sorted(ids, key=lambda i: (boxes[i][1], -boxes[i][0]))
+    return order(list(range(len(boxes))))
+
+
+def _detect_boxes_manga(orig: Image.Image, manga_dir: str) -> List[dict]:
+    """Fast (~150 ms) manga OCR + BubbleSeg auto-seeding tailored for box_edit.
+
+    - Speech bubbles (BubbleSeg): merges all lines inside the same bubble into ONE tight text box.
+    - Unframed text (bubble-less illustrations / SFX / captions): clusters only tightly-adjacent
+      same-orientation lines (capped <= 460 px) so half-page illustrations never collapse into 1 giant box.
+    """
+    import threading
+    import vulkantorch as mt
+    from ocr_vt.manga_ocr import MangaOcr
+
+    bgr = np.asarray(orig.convert("RGB"))[:, :, ::-1].copy()
+    h, w = bgr.shape[:2]
+
+    rt = mt.Runtime()
+    dev = rt.gpu()
+    ocr = MangaOcr(
+        device=dev,
+        runtime=rt,
+        det_path=os.path.join(manga_dir, "manga_det.f32.gguf"),
+        rec_path=os.path.join(manga_dir, "manga_rec.f32.gguf"),
+        dict_path=os.path.join(manga_dir, "ppocrv6_dict.txt"),
+    )
+
+    bub_path = os.path.join(manga_dir, "bubble.f32.gguf")
+    bub_items = []
+    seg = None
+    if os.path.isfile(bub_path):
+        from manga_vt.bubble_seg import BubbleSeg
+        if hasattr(rt, "create_stream"):
+            bstream = rt.create_stream()
+            seg = BubbleSeg(rt=rt, device=bstream.gpu(), stream=bstream, model_path=bub_path)
+            holder = [None, None]
+            def _run_bub():
+                try:
+                    holder[0] = seg.segment(bgr)
+                except Exception as exc:
+                    holder[1] = exc
+            t_b = threading.Thread(target=_run_bub)
+            t_b.start()
+            recs = ocr.read_page(bgr)
+            t_b.join()
+            if holder[1] is not None:
+                raise holder[1]
+            bub_items = holder[0] or []
+        else:
+            recs = ocr.read_page(bgr)
+            seg = BubbleSeg(rt=rt, device=dev, model_path=bub_path)
+            bub_items = seg.segment(bgr)
+    else:
+        recs = ocr.read_page(bgr)
+
+    del ocr, seg, rt
+    gc.collect()
+
+    lines: List[dict] = []
+    for r in recs:
+        q = np.asarray(r["box"], dtype=np.float32)
+        bb = (float(q[:, 0].min()), float(q[:, 1].min()), float(q[:, 0].max()), float(q[:, 1].max()))
+        lines.append({
+            "bbox": bb,
+            "text": (r.get("text") or "").strip(),
+            "score": float(r.get("score", 0.0)),
+            "conf": float(r.get("rec_score", 0.0)),
+            "bubble": -1,
+        })
+
+    bubbles = [
+        {"box": tuple(float(v) for v in it["box"]), "score": float(it["score"]), "mask": m}
+        for it, m in bub_items
+    ]
+
+    # Assign lines to bubbles by mask overlap
+    for l in lines:
+        x0, y0, x1, y1 = [int(round(v)) for v in l["bbox"]]
+        x0 = max(0, min(w - 1, x0)); x1 = max(x0 + 1, min(w, x1))
+        y0 = max(0, min(h - 1, y0)); y1 = max(y0 + 1, min(h, y1))
+        area = float((x1 - x0) * (y1 - y0))
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        best, bi = 0.0, -1
+        for i, b in enumerate(bubbles):
+            bx = b["box"]
+            if x1 <= bx[0] or x0 >= bx[2] or y1 <= bx[1] or y0 >= bx[3]:
+                continue
+            frac = float((b["mask"][y0:y1, x0:x1] > 0).sum()) / area
+            if frac > best:
+                best, bi = frac, i
+        if bi >= 0 and (best >= 0.5 or (best >= 0.2 and bubbles[bi]["mask"][cy, cx] > 0)):
+            l["bubble"] = bi
+
+    raw_groups: List[dict] = []
+
+    def _infer_vertical(ls: List[dict], box: Tuple[float, float, float, float]) -> bool:
+        vt = sum(1 for l in ls if (l["bbox"][3] - l["bbox"][1]) > (l["bbox"][2] - l["bbox"][0]) * 1.2)
+        hz = sum(1 for l in ls if (l["bbox"][2] - l["bbox"][0]) > (l["bbox"][3] - l["bbox"][1]) * 1.2)
+        if vt > hz:
+            return True
+        if hz > vt:
+            return False
+        return (box[3] - box[1]) > (box[2] - box[0]) * 1.15
+
+    # 1. Bubble regions: tight union of text lines inside each speech bubble
+    for bi, b in enumerate(bubbles):
+        if b["score"] < 0.30:
+            continue
+        assigned = [l for l in lines if l["bubble"] == bi]
+        kept = [l for l in assigned if l["conf"] >= 0.40 and l["text"]]
+        if not kept:
+            continue
+        if len(kept) == 1 and kept[0]["score"] < 0.55 and kept[0]["conf"] < 0.80:
+            continue
+        ux0 = min(l["bbox"][0] for l in kept)
+        uy0 = min(l["bbox"][1] for l in kept)
+        ux1 = max(l["bbox"][2] for l in kept)
+        uy1 = max(l["bbox"][3] for l in kept)
+        pad = max(4.0, min(10.0, 0.06 * min(ux1 - ux0, uy1 - uy0)))
+        bx0, by0, bx1, by1 = b["box"]
+        tx0 = max(0.0, max(bx0 - 4.0, ux0 - pad))
+        ty0 = max(0.0, max(by0 - 4.0, uy0 - pad))
+        tx1 = min(float(w), min(bx1 + 4.0, ux1 + pad))
+        ty1 = min(float(h), min(by1 + 4.0, uy1 + pad))
+        vert = _infer_vertical(kept, (tx0, ty0, tx1, ty1))
+        ordered = _order_manga_lines(kept, vert)
+        src = _smart_join_text([l["text"] for l in ordered])
+        if src:
+            raw_groups.append({
+                "box": (tx0, ty0, tx1, ty1),
+                "src": src,
+                "vertical": vert,
+                "kind": "bubble",
+            })
+
+    # 2. Unframed lines: conservative proximity clustering (never merges distant half-page annotations)
+    page_min = min(h, w)
+    unframed = []
+    for l in lines:
+        if l["bubble"] >= 0 or not l["text"] or l["conf"] < 0.40:
+            continue
+        bw = l["bbox"][2] - l["bbox"][0]
+        bh = l["bbox"][3] - l["bbox"][1]
+        if min(bw, bh) < 0.015 * page_min and l["score"] < 0.50:
+            continue
+        unframed.append(l)
+
+    n = len(unframed)
+    parent = list(range(n))
+    comp_box = [list(l["bbox"]) for l in unframed]
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def _can_pair_unframed(a: dict, b: dict) -> bool:
+        ax0, ay0, ax1, ay1 = a["bbox"]
+        bx0, by0, bx1, by1 = b["bbox"]
+        aw, ah = max(1.0, ax1 - ax0), max(1.0, ay1 - ay0)
+        bw, bh = max(1.0, bx1 - bx0), max(1.0, by1 - by0)
+        av = ah > aw * 1.15
+        bv = bh > bw * 1.15
+        ahz = aw > ah * 1.15
+        bhz = bw > bh * 1.15
+        if (av and bhz) or (ahz and bv):
+            return False
+        xgap = max(0.0, max(ax0, bx0) - min(ax1, bx1))
+        ygap = max(0.0, max(ay0, by0) - min(ay1, by1))
+        xov = min(ax1, bx1) - max(ax0, bx0)
+        yov = min(ay1, by1) - max(ay0, by0)
+        if av or bv:
+            w_min, w_max = min(aw, bw), max(aw, bw)
+            if w_max / w_min > 2.2:
+                return False
+            # Side-by-side vertical columns in the same phrase
+            if xgap <= max(14.0, 0.85 * w_min) and yov >= 0.25 * min(ah, bh):
+                return True
+            # Split segments of the exact same vertical column
+            if ygap <= max(12.0, 0.45 * w_min) and xov >= 0.50 * w_min:
+                return True
+            return False
+        else:
+            h_min, h_max = min(ah, bh), max(ah, bh)
+            if h_max / h_min > 2.2:
+                return False
+            # Stacked horizontal lines in the same phrase
+            if ygap <= max(14.0, 0.85 * h_min) and xov >= 0.25 * min(aw, bw):
+                return True
+            # Split segments of the exact same horizontal line
+            if xgap <= max(12.0, 0.45 * h_min) and yov >= 0.50 * h_min:
+                return True
+            return False
+
+    max_unframed_span = 460.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            ri, rj = find(i), find(j)
+            if ri == rj:
+                continue
+            if not _can_pair_unframed(unframed[i], unframed[j]):
+                continue
+            bi, bj = comp_box[ri], comp_box[rj]
+            ux0, uy0 = min(bi[0], bj[0]), min(bi[1], bj[1])
+            ux1, uy1 = max(bi[2], bj[2]), max(bi[3], bj[3])
+            if max(ux1 - ux0, uy1 - uy0) > max_unframed_span:
+                continue
+            parent[rj] = ri
+            comp_box[ri] = [ux0, uy0, ux1, uy1]
+
+    clusters: Dict[int, List[dict]] = {}
+    for i, l in enumerate(unframed):
+        clusters.setdefault(find(i), []).append(l)
+
+    for grp in clusters.values():
+        ux0 = min(l["bbox"][0] for l in grp)
+        uy0 = min(l["bbox"][1] for l in grp)
+        ux1 = max(l["bbox"][2] for l in grp)
+        uy1 = max(l["bbox"][3] for l in grp)
+        pad = 4.0
+        box = (max(0.0, ux0 - pad), max(0.0, uy0 - pad), min(float(w), ux1 + pad), min(float(h), uy1 + pad))
+        vert = _infer_vertical(grp, box)
+        ordered = _order_manga_lines(grp, vert)
+        src = _smart_join_text([l["text"] for l in ordered])
+        if src:
+            raw_groups.append({
+                "box": box,
+                "src": src,
+                "vertical": vert,
+                "kind": "unframed",
+            })
+
+    order = _xy_reading_order([g["box"] for g in raw_groups])
+    out_boxes: List[dict] = []
+    for idx, gi in enumerate(order):
+        g = raw_groups[gi]
+        out_boxes.append(_normalize_box_entry({
+            "id": f"B{idx + 1:02d}",
+            "box": list(g["box"]),
+            "src": g["src"],
+            "dst": "",
+            "vertical": bool(g["vertical"]),
+            "kind": g["kind"],
+            "mode": "turbo",
+            "crop_pad": 40,
+            "mask_pad": 8,
+            "feather": 8,
+            "style_hint": "",
+            "prompt": "",
+            "enabled": True,
+        }, idx, w, h))
+    return out_boxes
+
+
+def _verify_char_acc(ocr_txt: str, expected: str) -> float:
+    """Fuzzy substring character match ratio (same semantics as tiled_edit.verify_blocks_acc)."""
+    import re
+    from difflib import SequenceMatcher
+    clean = lambda s: re.sub(r"[\s\u3000.,。，、!！?？:：;；'\"“”‘’「」『』()（）【】\[\]~～\-—…·・]+", "", s or "")
+    exp = clean(expected)
+    if not exp:
+        return 1.0
+    got = clean(ocr_txt)
+    if not got:
+        return 0.0
+    if exp in got:
+        return 1.0
+    m = len(exp)
+    if len(got) <= m + 4:
+        return SequenceMatcher(None, got, exp).ratio()
+    best = 0.0
+    win = m + 2
+    for i in range(0, max(1, len(got) - m + 2)):
+        r = SequenceMatcher(None, got[i:i + win], exp).ratio()
+        if r > best:
+            best = r
+    return best
+
+
+def _verify_boxes_manga(
+    stitched: Image.Image,
+    boxes: List[dict],
+    only_ids: Optional[set],
+    render_stats: Dict[str, dict],
+    manga_dir: str,
+) -> None:
+    """Fast (~150 ms) Simplified-Chinese OCR readback verification using MangaOcr."""
+    import vulkantorch as mt
+    from ocr_vt.manga_ocr import MangaOcr
+
+    bgr = np.asarray(stitched.convert("RGB"))[:, :, ::-1].copy()
+    img_h, img_w = bgr.shape[:2]
+
+    rt = mt.Runtime()
+    ocr = MangaOcr(
+        device=rt.gpu(),
+        runtime=rt,
+        det_path=os.path.join(manga_dir, "manga_det.f32.gguf"),
+        rec_path=os.path.join(manga_dir, "manga_rec.f32.gguf"),
+        dict_path=os.path.join(manga_dir, "ppocrv6_dict.txt"),
+    )
+    recs = ocr.read_page(bgr)
+    page_lines = []
+    for r in recs:
+        q = np.asarray(r["box"], dtype=np.float32)
+        bb = (float(q[:, 0].min()), float(q[:, 1].min()), float(q[:, 0].max()), float(q[:, 1].max()))
+        page_lines.append({"bbox": bb, "text": (r.get("text") or "").strip()})
+
+    for b in boxes:
+        bid = b["id"]
+        if not b.get("enabled", True) or not (b.get("dst") or "").strip():
+            continue
+        if only_ids is not None and bid not in only_ids:
+            continue
+        x0, y0, x1, y1 = b["box"]
+        ex0, ey0, ex1, ey1 = x0 - 12, y0 - 12, x1 + 12, y1 + 12
+        matched = []
+        for l in page_lines:
+            lx0, ly0, lx1, ly1 = l["bbox"]
+            cx, cy = 0.5 * (lx0 + lx1), 0.5 * (ly0 + ly1)
+            ix = max(0.0, min(ex1, lx1) - max(ex0, lx0))
+            iy = max(0.0, min(ey1, ly1) - max(ey0, ly0))
+            larea = max(1.0, (lx1 - lx0) * (ly1 - ly0))
+            if (ex0 <= cx <= ex1 and ey0 <= cy <= ey1) or (ix * iy / larea >= 0.45):
+                matched.append(l)
+
+        # Fallback: cropped box readback if full-page scan missed a tiny/tight box
+        if not matched:
+            cx0, cy0 = max(0, x0 - 16), max(0, y0 - 16)
+            cx1, cy1 = min(img_w, x1 + 16), min(img_h, y1 + 16)
+            crop_bgr = bgr[cy0:cy1, cx0:cx1].copy()
+            for r in ocr.read_page(crop_bgr):
+                q = np.asarray(r["box"], dtype=np.float32)
+                bb = (float(q[:, 0].min()), float(q[:, 1].min()), float(q[:, 0].max()), float(q[:, 1].max()))
+                matched.append({"bbox": bb, "text": (r.get("text") or "").strip()})
+
+        ordered = _order_manga_lines(matched, bool(b.get("vertical", True)))
+        ocr_txt = _smart_join_text([l["text"] for l in ordered])
+        acc = _verify_char_acc(ocr_txt, b["dst"])
+        render_stats.setdefault(bid, {})["ocr_txt"] = ocr_txt
+        render_stats[bid]["ocr_acc"] = round(acc, 3)
+
+    del ocr, rt
+    gc.collect()
+
+
+# ---------------------------------------------------------------------------
 # Subcommands: init / mark / render / stitch
 # ---------------------------------------------------------------------------
 
@@ -672,35 +1145,76 @@ def cmd_init(args) -> dict:
     orig = Image.open(img_path).convert("RGB")
     img_w, img_h = orig.size
 
+    ocr_req = "none" if args.no_ocr else (args.ocr or "auto")
+    ocr_backend = "none"
     boxes: List[dict] = []
     t_ocr = 0.0
     ocr_note = ""
-    if not args.no_ocr:
+
+    def _try_manga() -> bool:
+        nonlocal boxes, t_ocr, ocr_backend, ocr_note
+        mdir = _resolve_manga_model_dir(getattr(args, "manga_model_dir", None))
+        if not mdir:
+            ocr_note = "manga OCR models (manga_det/rec + ppocrv6_dict) not found."
+            return False
+        t0 = time.perf_counter()
+        boxes = _detect_boxes_manga(orig, mdir)
+        t_ocr = time.perf_counter() - t0
+        ocr_backend = "manga"
+        return True
+
+    def _try_paddle() -> bool:
+        nonlocal boxes, t_ocr, ocr_backend, ocr_note
+        t0 = time.perf_counter()
+        from .tiled_edit import detect_blocks_spotting, load_paddleocr_vl
+        vl = load_paddleocr_vl()
+        blocks = detect_blocks_spotting(orig, vl=vl)
+        del vl
+        gc.collect()
+        t_ocr = time.perf_counter() - t0
+        for idx, blk in enumerate(blocks):
+            src_txt = "".join(blk.lines_src) if blk.vertical else " ".join(blk.lines_src)
+            boxes.append(_normalize_box_entry({
+                "id": f"B{idx + 1:02d}",
+                "box": list(blk.box),
+                "src": src_txt,
+                "dst": "",
+                "vertical": bool(blk.vertical),
+                "plain": bool(blk.is_plain_printed),
+                "mode": "turbo",
+                "crop_pad": 40,
+                "mask_pad": 8,
+                "feather": 8,
+                "style_hint": "",
+                "prompt": "",
+                "enabled": True,
+            }, idx, img_w, img_h))
+        ocr_backend = "paddle"
+        return True
+
+    if ocr_req in ("auto", "manga"):
         try:
-            t0 = time.perf_counter()
-            from .tiled_edit import detect_blocks_spotting, load_paddleocr_vl
-            vl = load_paddleocr_vl()
-            blocks = detect_blocks_spotting(orig, vl=vl)
-            del vl
-            gc.collect()
-            t_ocr = time.perf_counter() - t0
-            for idx, blk in enumerate(blocks):
-                src_txt = "".join(blk.lines_src) if blk.vertical else " ".join(blk.lines_src)
-                boxes.append(_normalize_box_entry({
-                    "id": f"B{idx + 1:02d}",
-                    "box": list(blk.box),
-                    "src": src_txt,
-                    "dst": "",
-                    "vertical": bool(blk.vertical),
-                    "plain": bool(blk.is_plain_printed),
-                    "mode": "turbo",
-                    "crop_pad": 40,
-                    "mask_pad": 8,
-                    "feather": 8,
-                    "style_hint": "",
-                    "prompt": "",
-                    "enabled": True,
-                }, idx, img_w, img_h))
+            if not _try_manga() and ocr_req == "auto":
+                try:
+                    _try_paddle()
+                except Exception as exc2:
+                    ocr_note = f"{ocr_note} PaddleOCR-VL also unavailable ({exc2}); using pure visual coordinate grid."
+                    print(f"[box_edit] {ocr_note}", file=sys.stderr, flush=True)
+            elif ocr_backend == "none":
+                print(f"[box_edit] {ocr_note}", file=sys.stderr, flush=True)
+        except Exception as exc:
+            if ocr_req == "auto":
+                try:
+                    _try_paddle()
+                except Exception as exc2:
+                    ocr_note = f"manga OCR failed ({exc}); PaddleOCR-VL unavailable ({exc2}); using pure visual coordinate grid."
+                    print(f"[box_edit] {ocr_note}", file=sys.stderr, flush=True)
+            else:
+                ocr_note = f"manga OCR failed ({exc}); continuing with pure visual coordinate grid."
+                print(f"[box_edit] {ocr_note}", file=sys.stderr, flush=True)
+    elif ocr_req == "paddle":
+        try:
+            _try_paddle()
         except Exception as exc:
             ocr_note = f"PaddleOCR-VL unavailable ({exc}); continuing with pure visual coordinate grid."
             print(f"[box_edit] {ocr_note}", file=sys.stderr, flush=True)
@@ -740,10 +1254,11 @@ def cmd_init(args) -> dict:
         "work_dir": work_dir,
         "image_path": img_path,
         "image_size": [img_w, img_h],
+        "ocr_backend": ocr_backend,
         "ocr_s": round(t_ocr, 2),
         "grid_overview": grid_path,
         "boxes_json": _boxes_path(work_dir),
-        "boxes": [{"id": b["id"], "box": b["box"], "src": b["src"], "vertical": b["vertical"], "plain": b.get("plain", False)} for b in boxes],
+        "boxes": [{"id": b["id"], "box": b["box"], "src": b["src"], "vertical": b["vertical"], "kind": b.get("kind", "unknown")} for b in boxes],
     }
     if ocr_note:
         res["ocr_note"] = ocr_note
@@ -878,39 +1393,53 @@ def cmd_render(args) -> dict:
         dit_p, llm_p, mmp_p, vae_p = resolve_default_paths(args.models_dir, turbo=use_turbo)
         pipe = QwenImage21Pipeline(
             dit_p, llm_p, mmp_p, vae_p,
-            f32acc=True, fa_f16acc=not args.fa_f32acc, keep_te_loaded=True,
+            f32acc=True, fa_f16acc=not args.fa_f32acc, keep_te_loaded=False,
         )
         n_steps = 8 if pipe.is_turbo else 25
         cache_mode = "none" if pipe.is_turbo else "fbcache"
 
+        jobs = []
+        job_meta = []
+        max_res = min(int(args.tile_res), 512)
         for b in to_run:
-            bid = b["id"]
             crop_box = _compute_crop_box(b["box"], img_w, img_h, int(b.get("crop_pad", 40)))
             cx0, cy0, cx1, cy1 = crop_box
             cw, ch = cx1 - cx0, cy1 - cy0
             crop_pil = orig.crop(crop_box)
 
-            max_res = min(int(args.tile_res), 512)
             diag = math.sqrt(cw * ch)
             res = int(round(min(max(diag * 1.35, 384), max_res) / 32.0)) * 32
             res = max(384, min(max_res, res))
 
             prompt = build_box_prompt(b)
             seed = int(b.get("seed", args.seed)) if (args.ids is None and "seed" in b) else int(args.seed)
+            jobs.append({
+                "prompt": prompt,
+                "images": [crop_pil],
+                "resolution": res,
+                "steps": n_steps,
+                "cfg": 1.0,
+                "seed": seed,
+                "cache_mode": cache_mode,
+                "cache_thresh": 0.18,
+                "cache_interval": 3,
+            })
+            job_meta.append((b, crop_box, res, seed, prompt))
 
-            t0 = time.perf_counter()
-            out_tile, tinfo = pipe.generate(
-                prompt=prompt,
-                images=[crop_pil],
-                resolution=res,
-                steps=n_steps,
-                cfg=1.0,
-                seed=seed,
-                cache_mode=cache_mode,
-                cache_thresh=0.18,
-                cache_interval=3,
+        def _log_sampled(idx: int, tinfo: dict):
+            b_cur, _, res_cur, seed_cur, _ = job_meta[idx]
+            print(
+                f"  [{b_cur['id']}] res={res_cur} steps={n_steps} seed={seed_cur} "
+                f"sample={tinfo.get('dit_sample_s', 0):.2f}s (te={tinfo.get('text_encode_s', 0):.2f}s) "
+                f"dst={b_cur.get('dst','')!r}",
+                file=sys.stderr, flush=True,
             )
-            dt = time.perf_counter() - t0
+
+        batch_out = pipe.generate_batch(jobs, on_sampled=_log_sampled)
+
+        for (out_tile, tinfo), (b, crop_box, res, seed, prompt) in zip(batch_out, job_meta):
+            bid = b["id"]
+            dt = float(tinfo.get("total_s", 0.0))
 
             # Save active edit + numbered retry archive
             edit_path = os.path.join(box_dir, f"{bid}_edit.png")
@@ -939,10 +1468,6 @@ def cmd_render(args) -> dict:
                 "res": res,
                 "try_idx": try_idx,
             }
-            print(
-                f"  [{bid}] res={res} steps={n_steps} seed={seed} gen={dt:.2f}s (sample={tinfo.get('dit_sample_s', 0):.2f}s) dst={b.get('dst','')!r}",
-                file=sys.stderr, flush=True,
-            )
 
         del pipe
         gc.collect()
@@ -950,27 +1475,43 @@ def cmd_render(args) -> dict:
     out_path = os.path.abspath(args.out) if args.out else os.path.join(work_dir, "04_output.png")
     stitched = _stitch_all(orig, boxes, work_dir, out_path)
 
-    # Optional PaddleOCR-VL readback check (runs AFTER DiT is unloaded so VRAM stays super safe!)
-    if args.verify:
-        try:
-            from .tiled_edit import load_paddleocr_vl, verify_blocks_acc
-            vl = load_paddleocr_vl()
-            for b in boxes:
-                bid = b["id"]
-                if not b.get("enabled", True) or not (b.get("dst") or "").strip():
-                    continue
-                if only_ids is not None and bid not in only_ids:
-                    continue
-                x0, y0, x1, y1 = b["box"]
-                crop_chk = stitched.crop((max(0, x0 - 16), max(0, y0 - 16), min(img_w, x1 + 16), min(img_h, y1 + 16)))
-                ocr_txt, _, _ = vl.read(crop_chk, prompt="OCR:", max_new_tokens=96)
-                acc = verify_blocks_acc(ocr_txt, [b["dst"]])
-                render_stats.setdefault(bid, {})["ocr_txt"] = ocr_txt
-                render_stats[bid]["ocr_acc"] = round(acc, 3)
-            del vl
-            gc.collect()
-        except Exception as exc:
-            print(f"[box_edit] --verify skipped (PaddleOCR-VL unavailable: {exc})", file=sys.stderr, flush=True)
+    # Optional OCR readback check (runs AFTER DiT is unloaded so VRAM stays super safe!)
+    verify_backend = None
+    if args.verify and getattr(args, "ocr", "auto") != "none":
+        ocr_req = getattr(args, "ocr", "auto")
+        done_verify = False
+        if ocr_req in ("auto", "manga"):
+            try:
+                mdir = _resolve_manga_model_dir(getattr(args, "manga_model_dir", None), args.models_dir)
+                if mdir:
+                    _verify_boxes_manga(stitched, boxes, only_ids, render_stats, mdir)
+                    verify_backend = "manga"
+                    done_verify = True
+                elif ocr_req == "manga":
+                    print("[box_edit] --verify skipped (manga OCR models not found)", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"[box_edit] --verify manga OCR failed ({exc})", file=sys.stderr, flush=True)
+        if not done_verify and ocr_req in ("auto", "paddle"):
+            try:
+                from .tiled_edit import load_paddleocr_vl, verify_blocks_acc
+                vl = load_paddleocr_vl()
+                for b in boxes:
+                    bid = b["id"]
+                    if not b.get("enabled", True) or not (b.get("dst") or "").strip():
+                        continue
+                    if only_ids is not None and bid not in only_ids:
+                        continue
+                    x0, y0, x1, y1 = b["box"]
+                    crop_chk = stitched.crop((max(0, x0 - 16), max(0, y0 - 16), min(img_w, x1 + 16), min(img_h, y1 + 16)))
+                    ocr_txt, _, _ = vl.read(crop_chk, prompt="OCR:", max_new_tokens=96)
+                    acc = verify_blocks_acc(ocr_txt, [b["dst"]])
+                    render_stats.setdefault(bid, {})["ocr_txt"] = ocr_txt
+                    render_stats[bid]["ocr_acc"] = round(acc, 3)
+                del vl
+                gc.collect()
+                verify_backend = "paddle"
+            except Exception as exc:
+                print(f"[box_edit] --verify skipped (OCR unavailable: {exc})", file=sys.stderr, flush=True)
 
     qa_path = render_qa_sheet(orig, stitched, boxes, render_stats, work_dir)
     sess["render_stats"] = render_stats
@@ -1227,10 +1768,13 @@ def main(argv=None):
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init", help="Init workspace, optional OCR spotting & 01_grid_overview.png")
+    p_init = sub.add_parser("init", help="Init workspace, fast manga OCR+BubbleSeg auto-seeding & 01_grid_overview.png")
     p_init.add_argument("--image", required=True, help="Source manga image path")
     p_init.add_argument("--work", required=True, help="Session working directory")
-    p_init.add_argument("--no-ocr", action="store_true", help="Skip PaddleOCR-VL spotting (manual boxes only)")
+    p_init.add_argument("--ocr", choices=["auto", "manga", "paddle", "none"], default="auto",
+                        help="OCR backend (default: auto -> manga 32.8MB first, fallback paddle, else pure grid)")
+    p_init.add_argument("--manga-model-dir", default=None, help="Optional explicit directory for manga OCR/bubble GGUFs")
+    p_init.add_argument("--no-ocr", action="store_true", help="Alias for --ocr none (manual boxes only)")
     p_init.add_argument("--grid-step", type=int, default=0, help="Major grid spacing in px (default auto 100/200)")
 
     p_mark = sub.add_parser("mark", help="Draw red boxes + galgame-mcp crosshairs & zoomed confirm sheet")
@@ -1249,7 +1793,10 @@ def main(argv=None):
     p_ren.add_argument("--tile-res", type=int, default=512, help="Max tile resolution (default 512, keep <=512)")
     p_ren.add_argument("--base", action="store_true", help="Use Base 25-step model instead of default Turbo 8-step")
     p_ren.add_argument("--fa-f32acc", action="store_true", help="Use F32 accumulation in FlashAttention")
-    p_ren.add_argument("--verify", action="store_true", help="Run PaddleOCR-VL OCR verification after render")
+    p_ren.add_argument("--verify", action="store_true", help="Run fast manga OCR (or paddle) readback verification after render")
+    p_ren.add_argument("--ocr", choices=["auto", "manga", "paddle", "none"], default="auto",
+                       help="OCR backend for --verify (default: auto -> manga first)")
+    p_ren.add_argument("--manga-model-dir", default=None, help="Optional explicit directory for manga OCR GGUFs")
     p_ren.add_argument("--models-dir", default=def_models)
     p_ren.add_argument("--out", default=None, help="Override output PNG path (default: <work>/04_output.png)")
 

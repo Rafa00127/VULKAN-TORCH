@@ -33,6 +33,9 @@ def model_dir():
         return env
     if is_frozen():
         return os.path.join(exe_dir(), "models")
+    bundled = os.path.join(os.path.dirname(os.path.dirname(_PKG_DIR)), "models", "manga")
+    if os.path.isdir(bundled):
+        return bundled
     return os.path.join(_REPO_ROOT, "model", "manga")
 
 

@@ -26,7 +26,7 @@ layout (push_constant) uniform parameter {
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-shared float red_sh[8];
+shared float red_sh[32];
 
 float wg_reduce_sum(float v) {
     float sg = subgroupAdd(v);
