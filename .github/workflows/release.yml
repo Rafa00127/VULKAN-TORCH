@@ -1,0 +1,472 @@
+name: Build & Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (e.g. v0.1.0). Leave empty for a dry-run build artifact only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  # Universal x86-64 portable CPU flags (GGML_NATIVE=OFF, zero AVX/AVX2/AVX-512/BMI2/SSE4.2)
+  # so every 64-bit x86 CPU (old Xeon/Core through modern Intel 14th-gen & Ryzen) runs cleanly.
+  # GPU Vulkan inference speed is 100% unaffected.
+  PORTABLE_CPU_FLAGS: >-
+    -DGGML_NATIVE=OFF
+    -DGGML_AVX512=OFF
+    -DGGML_AVX512_VBMI=OFF
+    -DGGML_AVX512_VNNI=OFF
+    -DGGML_AVX512_BF16=OFF
+    -DGGML_AVX_VNNI=OFF
+    -DGGML_AVX2=OFF
+    -DGGML_AVX=OFF
+    -DGGML_BMI2=OFF
+    -DGGML_FMA=OFF
+    -DGGML_F16C=OFF
+    -DGGML_SSE42=OFF
+
+jobs:
+  # ===========================================================================
+  # Windows x64: vulkantorch.dll + Python 3.11-3.14 (.pyd bundle + .whl) + MingTts.Net
+  # ===========================================================================
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "push") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          $ver = if ($tag) { $tag.TrimStart('v', 'V') } else { "0.0.0.dev0" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release tag='$tag' version='$ver'"
+
+      - name: Query latest LunarG Vulkan SDK version
+        id: vkver
+        shell: pwsh
+        run: |
+          $v = (Invoke-WebRequest -Uri "https://vulkan.lunarg.com/sdk/latest/windows.txt" -UseBasicParsing).Content.Trim()
+          if (-not $v) { $v = "latest" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "LunarG Windows Vulkan SDK version: $v"
+
+      - name: Cache Vulkan SDK (Windows)
+        id: vk-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK\ci
+          key: vulkan-sdk-win-${{ steps.vkver.outputs.version }}
+
+      - name: Install LunarG Vulkan SDK (Windows)
+        if: steps.vk-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "vulkan_sdk.exe"
+          curl.exe -fsSL --retry 3 "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe" -o $installer
+          & $installer --root "C:\VulkanSDK\ci" --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK installer failed with $LASTEXITCODE" }
+          Remove-Item $installer -Force
+
+      - name: Export Vulkan SDK environment
+        shell: pwsh
+        run: |
+          "VULKAN_SDK=C:\VulkanSDK\ci" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\VulkanSDK\ci\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          & "C:\VulkanSDK\ci\Bin\glslc.exe" --version
+
+      - name: Setup Python 3.11
+        id: py311
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Setup Python 3.12
+        id: py312
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Setup Python 3.13
+        id: py313
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Setup Python 3.14
+        id: py314
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install pybind11 for Python 3.11-3.14
+        shell: pwsh
+        run: |
+          $pys = @(
+            "${{ steps.py311.outputs.python-path }}",
+            "${{ steps.py312.outputs.python-path }}",
+            "${{ steps.py313.outputs.python-path }}",
+            "${{ steps.py314.outputs.python-path }}"
+          )
+          foreach ($py in $pys) {
+            & $py -m pip install --upgrade --quiet pybind11
+            if ($LASTEXITCODE -ne 0) { throw "pybind11 install failed for $py" }
+          }
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build vulkantorch_core + vulkantorch.dll + Python 3.11-3.14 (.pyd)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cpuFlags = ($env:PORTABLE_CPU_FLAGS -split '\s+') | Where-Object { $_ }
+          $pys = @(
+            @{ ver = "3.11"; exe = "${{ steps.py311.outputs.python-path }}" },
+            @{ ver = "3.12"; exe = "${{ steps.py312.outputs.python-path }}" },
+            @{ ver = "3.13"; exe = "${{ steps.py313.outputs.python-path }}" },
+            @{ ver = "3.14"; exe = "${{ steps.py314.outputs.python-path }}" }
+          )
+
+          for ($i = 0; $i -lt $pys.Count; $i++) {
+            $py = $pys[$i]
+            $pbDir = (& $py.exe -c "import pybind11; print(pybind11.get_cmake_dir())").Trim()
+            Write-Host "`n=== Configuring & Building Python $($py.ver) ($($py.exe)) ===" -ForegroundColor Cyan
+
+            $cfgArgs = @(
+              "-G", "Ninja", "-S", ".", "-B", "build",
+              "-DCMAKE_BUILD_TYPE=Release",
+              "-DBUILD_PYTHON=ON",
+              "-DPYBIND11_FINDPYTHON=ON",
+              "-DPython_EXECUTABLE=$($py.exe)",
+              "-Dpybind11_DIR=$pbDir"
+            ) + $cpuFlags
+
+            if ($i -gt 0) {
+              # Clear only Python/pybind11 cache entries so ggml-vulkan shaders & vulkantorch_core.lib are reused!
+              $cfgArgs = @("-U", "*Python*", "-U", "*PYTHON*", "-U", "*pybind11*", "-U", "*PYBIND11*") + $cfgArgs
+            }
+
+            & cmake @cfgArgs
+            if ($LASTEXITCODE -ne 0) { throw "CMake configure failed for Python $($py.ver)" }
+
+            if ($i -eq 0) {
+              # Guard 1: ensure universal x86-64 (zero AVX/AVX2/AVX512/BMI2/SSE4.2 flags)
+              $simdHits = (Select-String -Path build/build.ninja -Pattern "^  (FLAGS|DEFINES) =" | Where-Object { $_.Line -match "/arch:|GGML_AVX|GGML_BMI2|GGML_SSE42" } | Measure-Object).Count
+              if ($simdHits -ne 0) { throw "Universal CPU guard failed: found $simdHits SIMD flags in build/build.ninja!" }
+              # Guard 2: ensure all 4 Vulkan GLSL extensions were enabled
+              foreach ($macro in @("GGML_VULKAN_COOPMAT_GLSLC_SUPPORT", "GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT", "GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT", "GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT")) {
+                if (-not (Select-String -Path build/build.ninja -Pattern $macro -Quiet)) {
+                  throw "Missing Vulkan feature macro in build/build.ninja: $macro"
+                }
+              }
+              & cmake --build build --target vulkantorch vulkantorch_py
+            } else {
+              & cmake --build build --target vulkantorch_py
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Build failed for Python $($py.ver)" }
+          }
+
+          Get-Item build/vulkantorch.dll, vulkantorch/_vulkantorch*.pyd | Select-Object Name, @{N="MB";E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build MingTts.Net (Windows x64)
+        shell: pwsh
+        run: |
+          dotnet publish example/CSharp/MingTts.Net/MingTts.Net.csproj `
+            -c Release -r win-x64 --self-contained false `
+            -o release_stage/MingTts.Net-win-x64
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish MingTts.Net failed" }
+          if (-not (Test-Path "release_stage/MingTts.Net-win-x64/vulkantorch.dll")) {
+            Copy-Item build/vulkantorch.dll release_stage/MingTts.Net-win-x64/ -Force
+          }
+
+      - name: Package Windows release assets (DLL, Wheels, Python bundle, MingTts.Net)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "release_assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $ver = "${{ steps.ver.outputs.version }}"
+          $py = "${{ steps.py312.outputs.python-path }}"
+
+          # 1. C / C# Native DLL zip
+          $dllStage = "release_stage/vulkantorch-win-x64-dll"
+          New-Item -ItemType Directory -Force -Path $dllStage | Out-Null
+          Copy-Item build/vulkantorch.dll $dllStage/ -Force
+          Copy-Item src/c_api.h $dllStage/ -Force
+          Copy-Item README.md $dllStage/ -Force
+          Compress-Archive -Path "$dllStage/*" -DestinationPath "$outDir/vulkantorch-win-x64-dll.zip" -CompressionLevel Optimal
+
+          # 2. Standard PEP 427 wheels (cp311-cp314)
+          foreach ($pyd in (Get-Item vulkantorch/_vulkantorch.cp3*-win_amd64.pyd | Sort-Object Name)) {
+            & $py tools/package_wheel.py --ext $pyd.FullName --version $ver --out-dir $outDir
+            if ($LASTEXITCODE -ne 0) { throw "package_wheel failed for $($pyd.Name)" }
+          }
+
+          # 3. Complete portable Python bundle (vulkantorch + all 4 .pyds + full example/python scripts, no models)
+          $pyStage = "release_stage/vulkantorch-python-win-x64-py311-314"
+          New-Item -ItemType Directory -Force -Path "$pyStage/vulkantorch", "$pyStage/example/python" | Out-Null
+          Copy-Item vulkantorch/*.py "$pyStage/vulkantorch/" -Force
+          Copy-Item vulkantorch/_vulkantorch.cp3*-win_amd64.pyd "$pyStage/vulkantorch/" -Force
+          Copy-Item example/python/* "$pyStage/example/python/" -Recurse -Force
+          Get-ChildItem $pyStage -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+          Get-ChildItem $pyStage -Recurse -File -Filter "*.pyc" | Remove-Item -Force
+          Copy-Item README.md "$pyStage/" -Force
+          Compress-Archive -Path "$pyStage/*" -DestinationPath "$outDir/vulkantorch-python-win-x64-py311-314.zip" -CompressionLevel Optimal
+
+          # 4. MingTts.Net zip
+          Compress-Archive -Path "release_stage/MingTts.Net-win-x64/*" -DestinationPath "$outDir/MingTts.Net-win-x64.zip" -CompressionLevel Optimal
+
+          Get-Item "$outDir/*" | Select-Object Name, @{N="MB";E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release_assets/*
+
+  # ===========================================================================
+  # Linux x64: libvulkantorch.so + Python 3.11-3.14 (.so bundle + .whl) + MingTts.Net
+  # ===========================================================================
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          VER="${TAG#v}"
+          VER="${VER#V}"
+          [ -z "$VER" ] && VER="0.0.0.dev0"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake libvulkan-dev xz-utils
+
+      - name: Query latest LunarG Vulkan SDK version (Linux)
+        id: vkver
+        shell: bash
+        run: |
+          VER=$(curl -fsSL "https://vulkan.lunarg.com/sdk/latest/linux.txt" | tr -d '[:space:]' || echo "latest")
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "LunarG Linux Vulkan SDK version: $VER"
+
+      - name: Cache Vulkan SDK (Linux)
+        id: vk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/vulkansdk
+          key: vulkan-sdk-linux-${{ steps.vkver.outputs.version }}
+
+      - name: Install LunarG Vulkan SDK (Linux)
+        if: steps.vk-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/vulkansdk"
+          curl -fsSL --retry 3 "https://sdk.lunarg.com/sdk/download/latest/linux/vulkan_sdk.tar.xz" -o "$RUNNER_TEMP/vulkan_sdk.tar.xz"
+          tar -xf "$RUNNER_TEMP/vulkan_sdk.tar.xz" -C "$HOME/vulkansdk"
+          rm -f "$RUNNER_TEMP/vulkan_sdk.tar.xz"
+
+      - name: Export Vulkan SDK environment
+        shell: bash
+        run: |
+          SDK_DIR=$(find "$HOME/vulkansdk" -maxdepth 2 -type d -name "x86_64" | head -n 1)
+          echo "VULKAN_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/bin" >> "$GITHUB_PATH"
+          "$SDK_DIR/bin/glslc" --version
+
+      - name: Setup Python 3.11
+        id: py311
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Setup Python 3.12
+        id: py312
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Setup Python 3.13
+        id: py313
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Setup Python 3.14
+        id: py314
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install pybind11 for Python 3.11-3.14
+        shell: bash
+        run: |
+          for PY in \
+            "${{ steps.py311.outputs.python-path }}" \
+            "${{ steps.py312.outputs.python-path }}" \
+            "${{ steps.py313.outputs.python-path }}" \
+            "${{ steps.py314.outputs.python-path }}"; do
+            "$PY" -m pip install --upgrade --quiet pybind11
+          done
+
+      - name: Build vulkantorch_core + libvulkantorch.so + Python 3.11-3.14 (.so)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYS=(
+            "${{ steps.py311.outputs.python-path }}"
+            "${{ steps.py312.outputs.python-path }}"
+            "${{ steps.py313.outputs.python-path }}"
+            "${{ steps.py314.outputs.python-path }}"
+          )
+
+          for i in "${!PYS[@]}"; do
+            PY="${PYS[$i]}"
+            PB_DIR="$("$PY" -c "import pybind11; print(pybind11.get_cmake_dir())")"
+            echo "=== Configuring & Building $PY ==="
+
+            UNSET_ARGS=()
+            if [ "$i" -gt 0 ]; then
+              UNSET_ARGS=(-U "*Python*" -U "*PYTHON*" -U "*pybind11*" -U "*PYBIND11*")
+            fi
+
+            cmake "${UNSET_ARGS[@]}" -G Ninja -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_PYTHON=ON \
+              -DPYBIND11_FINDPYTHON=ON \
+              -DPython_EXECUTABLE="$PY" \
+              -Dpybind11_DIR="$PB_DIR" \
+              $PORTABLE_CPU_FLAGS
+
+            if [ "$i" -eq 0 ]; then
+              if grep -E "^  (FLAGS|DEFINES) =" build/build.ninja | grep -E "(-march=native|-mavx|-mbmi2|-mfma|-mf16c|-msse4\.2|GGML_AVX|GGML_BMI2|GGML_SSE42)"; then
+                echo "ERROR: Universal CPU guard failed: found SIMD arch flags in build/build.ninja!"
+                exit 1
+              fi
+              for MACRO in GGML_VULKAN_COOPMAT_GLSLC_SUPPORT GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT; do
+                grep -q "$MACRO" build/build.ninja || { echo "Missing $MACRO in build/build.ninja"; exit 1; }
+              done
+              cmake --build build --target vulkantorch vulkantorch_py -j
+            else
+              cmake --build build --target vulkantorch_py -j
+            fi
+          done
+
+          ls -lh build/libvulkantorch.so vulkantorch/_vulkantorch*.so
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build MingTts.Net (Linux x64)
+        shell: bash
+        run: |
+          dotnet publish example/CSharp/MingTts.Net/MingTts.Net.csproj \
+            -c Release -r linux-x64 --self-contained false \
+            -o release_stage/MingTts.Net-linux-x64
+          cp -f build/libvulkantorch.so release_stage/MingTts.Net-linux-x64/
+
+      - name: Package Linux release assets (.so, Wheels, Python bundle, MingTts.Net)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="release_assets"
+          mkdir -p "$OUT"
+          VER="${{ steps.ver.outputs.version }}"
+          PY="${{ steps.py312.outputs.python-path }}"
+
+          # 1. C / C# Native .so tarball
+          SO_STAGE="release_stage/vulkantorch-linux-x64-so"
+          mkdir -p "$SO_STAGE"
+          cp build/libvulkantorch.so src/c_api.h README.md "$SO_STAGE/"
+          tar -czf "$OUT/vulkantorch-linux-x64-so.tar.gz" -C "$SO_STAGE" .
+
+          # 2. Standard PEP 427 wheels (cp311-cp314)
+          for SO in vulkantorch/_vulkantorch.cpython-3*-linux-gnu.so; do
+            "$PY" tools/package_wheel.py --ext "$SO" --version "$VER" --out-dir "$OUT"
+          done
+
+          # 3. Complete portable Python bundle (vulkantorch + all 4 .sos + full example/python scripts, no models)
+          PY_STAGE="release_stage/vulkantorch-python-linux-x64-py311-314"
+          mkdir -p "$PY_STAGE/vulkantorch" "$PY_STAGE/example/python"
+          cp vulkantorch/*.py vulkantorch/_vulkantorch.cpython-3*-linux-gnu.so "$PY_STAGE/vulkantorch/"
+          cp -r example/python/* "$PY_STAGE/example/python/"
+          find "$PY_STAGE" -type d -name "__pycache__" -exec rm -rf {} +
+          find "$PY_STAGE" -type f -name "*.pyc" -delete
+          cp README.md "$PY_STAGE/"
+          tar -czf "$OUT/vulkantorch-python-linux-x64-py311-314.tar.gz" -C "$PY_STAGE" .
+
+          # 4. MingTts.Net tarball
+          tar -czf "$OUT/MingTts.Net-linux-x64.tar.gz" -C release_stage/MingTts.Net-linux-x64 .
+
+          ls -lh "$OUT/"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release_assets/*
+
+  # ===========================================================================
+  # Publish GitHub Release (runs on v* tag push or workflow_dispatch with tag)
+  # ===========================================================================
+  release:
+    needs: [build-windows, build-linux]
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd all_assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          name: "VulkanTorch ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          generate_release_notes: true
+          body: |
+            ### Prebuilt VulkanTorch Binaries (No Model Weights Included)
+
+            - **Universal x86-64 CPU build**: compiled with `GGML_NATIVE=OFF` and no AVX/AVX2/AVX-512/BMI2/SSE4.2 requirement — runs on all 64-bit x86 CPUs.
+            - **Full Vulkan 1.4 shader suite**: compiled with `KHR_coopmat` (AMD RDNA3 `16x16x16` + NVIDIA RTX `16x16x32` INT8), `NV_coopmat2`, `integer_dot_product` (universal DP4A fallback), and `bfloat16`.
+
+            #### Included Assets
+            - **Native C / .NET runtime**: `vulkantorch-win-x64-dll.zip` / `vulkantorch-linux-x64-so.tar.gz`
+            - **Python wheels (`pip install`)**: `vulkantorch-*-cp311..cp314-{win_amd64,linux_x86_64}.whl`
+            - **Complete Python bundle** (`vulkantorch` + all `example/python/` inference scripts, Python 3.11–3.14): `vulkantorch-python-{win,linux}-x64-py311-314.{zip,tar.gz}`
+            - **C# Ming 3.0 TTS CLI**: `MingTts.Net-{win,linux}-x64.{zip,tar.gz}` (requires [.NET 10 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0))
+          files: all_assets/*
