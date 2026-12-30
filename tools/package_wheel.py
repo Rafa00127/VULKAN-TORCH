@@ -25,13 +25,25 @@ from typing import List, Tuple
 
 
 def normalize_version(raw: str) -> str:
-    """Convert a git tag (e.g. 'v0.1.0' or 'dev') into a PEP 440 version."""
-    v = raw.strip()
-    if v.startswith(("v", "V")):
-        v = v[1:]
-    if re.match(r"^\d+(\.\d+)*([a-zA-Z0-9.\-+]+)?$", v):
-        return v
-    return "0.0.0.dev0"
+    """Convert a git tag (e.g. 'v0.1.0', 'v0.0.1b1', 'v0.0.1-beta.1') into a strict PEP 440 version."""
+    v = raw.strip().lstrip("vV")
+    # Strict PEP 440 match: N(.N)*[(a|b|rc)N][.postN][.devN]
+    m = re.match(
+        r"^(\d+(?:\.\d+)*)(?:[.\-_]?(alpha|beta|rc|a|b)[.\-_]?(\d*))?(?:[.\-_]?(post|dev)[.\-_]?(\d*))?$",
+        v,
+        re.IGNORECASE,
+    )
+    if not m:
+        return "0.0.0.dev0"
+    base, pre_kind, pre_num, post_kind, post_num = m.groups()
+    out = base
+    if pre_kind:
+        k = pre_kind.lower()
+        k = {"alpha": "a", "beta": "b"}.get(k, k)
+        out += f"{k}{pre_num or '0'}"
+    if post_kind:
+        out += f".{post_kind.lower()}{post_num or '0'}"
+    return out
 
 
 def infer_tags(ext_name: str) -> Tuple[str, str, str]:

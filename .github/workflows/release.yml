@@ -452,11 +452,30 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Determine release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          if echo "$TAG" | grep -qiE '(^|[0-9.\-_])(a|b|rc|alpha|beta|dev)[0-9]*($|[.\-_])'; then
+            PRE="true"
+          else
+            PRE="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+          echo "Release tag=$TAG prerelease=$PRE"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
-          name: "VulkanTorch ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "VulkanTorch ${{ steps.meta.outputs.tag }}"
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body: |
             ### Prebuilt VulkanTorch Binaries (No Model Weights Included)
